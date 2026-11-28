@@ -483,9 +483,11 @@ Implemented with the format (build order items 1 and most of 2):
 Tooling (item 3, in part):
 
 - Per-agent keys in the node. A request with `agent` is signed by that agent's key
-  (`home/agents/<name>.key`), under a certificate the device issues: the device's
+  (`home/agents/<db>/<name>.key`), under a certificate the device issues: the device's
   area, at most 30 days and never past the device's certificate, renewed in the last
-  week when that extends it. The MCP server passes `SAMEROOT_AGENT`.
+  week when that extends it. The MCP server passes `SAMEROOT_AGENT`. A key holds at
+  most one certificate: a renewal, or a void of the certificate, gives the agent a new
+  key, so a void always covers the key.
 - `first_seen`: when the node first admitted each record, by its own clock.
 - RPC `certs`, `void.plan` (kept and dropped entries by `first_seen`), `void.add` and
   `void.sign`; CLI `sameroot certs` and `sameroot void <cert> [--keep-before]

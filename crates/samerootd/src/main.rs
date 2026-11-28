@@ -156,13 +156,17 @@ fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
 }
 
 /// Replaces the key at `path` with a new one, created as [`load_or_create_key`] does.
+/// The new key is complete on disk before it takes the place of the old one.
 fn replace_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
-    match std::fs::remove_file(path) {
+    let fresh = path.with_extension("key.new");
+    match std::fs::remove_file(&fresh) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    load_or_create_key(path)
+    let seed = load_or_create_key(&fresh)?;
+    std::fs::rename(&fresh, path)?;
+    Ok(seed)
 }
 
 /// A line-oriented `key value` file (peers, write certificates).
@@ -334,6 +338,9 @@ struct Node {
     backoff: Mutex<HashMap<Digest, (u32, Instant)>>,
     /// Slots for value fetches running at once.
     fetch_slots: tokio::sync::Semaphore,
+    /// Held while an agent's key and certificate are chosen, so that two writes never
+    /// issue two certificates for one key.
+    agent_identity: Mutex<()>,
 }
 
 impl Node {
@@ -793,10 +800,10 @@ impl Node {
     /// be revoked alone). The agent's certificate is issued by the device, within the
     /// device's own area, for 30 days, and renewed a week before it ends.
     ///
-    /// An agent key holds at most one certificate in a database, so a void of that
-    /// certificate covers the key. A new certificate comes with a new key when the
-    /// old key has a certificate there that is still valid or is voided. A voided
-    /// certificate is not used again.
+    /// An agent has one key in each database, and the key holds at most one
+    /// certificate, so a void of that certificate covers the key. A new certificate
+    /// comes with a new key when the old key already has a certificate. A key with a
+    /// voided certificate is not used again.
     fn writer(&self, db: &Digest, agent: Option<&str>) -> Result<Writer, String> {
         let (subspace, device_cert) = self.write_identity(db)?;
         if let Some(c) = &device_cert
@@ -823,14 +830,24 @@ impl Node {
         {
             return Err(format!("bad agent name {name:?}: use a-z, 0-9, - and _"));
         }
-        let dir = self.home.join("agents");
+        let _identity_guard = self.agent_identity.lock().expect("agent identity");
+        let dir = self.home.join("agents").join(db.to_hex());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let key_path = dir.join(format!("{name}.key"));
         let mut key =
             SecretKey::from_seed(load_or_create_key(&key_path).map_err(|e| e.to_string())?);
         let now = now_ms();
         let void_targets = self.store().void_targets(db).map_err(|e| e.to_string())?;
-        let is_voided = |c: &SignedCert| void_targets.contains(&VoidTarget::Cert(c.id()));
+        let certs_of_key: Vec<SignedCert> = self
+            .store()
+            .certs(db)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|c| c.cert.subject == key.public())
+            .collect();
+        let key_is_revoked = certs_of_key
+            .iter()
+            .any(|c| void_targets.contains(&VoidTarget::Cert(c.id())));
         let slot = format!("{}/{name}", db.to_hex());
         let parent = device_cert.as_ref().map(|c| c.id());
         let (area, not_after) = match &device_cert {
@@ -859,20 +876,12 @@ impl Node {
                     && c.cert.parent == parent
                     && c.cert.area == area
                     && (lasts_past_renewal || renewal_cannot_extend_it)
-                    && !is_voided(c)
+                    && !key_is_revoked
             });
         let cert = match current {
             Some(c) => c,
             None => {
-                let key_holds_a_certificate = self
-                    .store()
-                    .certs(db)
-                    .map_err(|e| e.to_string())?
-                    .iter()
-                    .any(|c| {
-                        c.cert.subject == key.public() && (c.cert.not_after > now || is_voided(c))
-                    });
-                if key_holds_a_certificate {
+                if !certs_of_key.is_empty() {
                     key = SecretKey::from_seed(replace_key(&key_path).map_err(|e| e.to_string())?);
                     log(format!("agent {name}: new key"));
                 }
@@ -888,9 +897,9 @@ impl Node {
                     endpoint: None,
                 }
                 .sign(&self.device);
-                self.store().add_cert(&c).map_err(|e| e.to_string())?;
                 add_pair(&self.home.join("agentcerts"), &slot, &c.id().to_hex(), true)
                     .map_err(|e| e.to_string())?;
+                self.store().add_cert(&c).map_err(|e| e.to_string())?;
                 log(format!(
                     "agent {name} in {}: certificate {}",
                     &db.to_hex()[..12],
@@ -2287,6 +2296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect(),
         ),
         warned: Mutex::new(HashSet::new()),
+        agent_identity: Mutex::new(()),
         synced: Mutex::new(HashSet::new()),
         pinned_at: Mutex::new(
             read_pairs(&home.join("successors"))

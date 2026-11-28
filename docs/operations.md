@@ -90,7 +90,7 @@ own subspace.
 
 With `SAMEROOT_AGENT=<name>` in the MCP server's environment (`claude`, `codex`,
 `agy`…), the node signs that agent's writes with a key of its own:
-- the key lives at `agents/<name>.key`;
+- the key lives at `agents/<database id>/<name>.key`, one key in each database;
 - the device issues the agent's certificate itself: within the device's own rights, for
   at most 30 days, never past the device's certificate;
 - the certificate is renewed in its last week.
@@ -135,7 +135,8 @@ any certificate in the database.
 
 An agent's key holds one certificate in a database. When the node renews the
 certificate, or after a void of it, the node gives the agent a new key and a new
-certificate at its next write. The voided key is not certified again. If you do not
+certificate at its next write. A key with a voided certificate is not used or
+certified again. If you do not
 know when an agent's key leaked, void each valid certificate of that agent:
 `sameroot certs` lists them by name.
 
