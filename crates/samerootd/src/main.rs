@@ -1915,8 +1915,7 @@ impl Node {
                 let devices: Vec<Value> = certs
                     .into_iter()
                     .filter(|c| {
-                        seen.insert(c.id())
-                            && c.cert.issuer == g.genesis.owner
+                        c.cert.issuer == g.genesis.owner
                             && g.genesis.owner.verify(&c.cert.id(), &c.sig).is_ok()
                             && c.cert.parent.is_none()
                             && c.cert.not_after > now
@@ -1924,6 +1923,7 @@ impl Node {
                                 VoidTarget::Cert(id) => *id == c.id(),
                                 VoidTarget::Key(k) => *k == c.cert.subject,
                             })
+                            && seen.insert(c.id())
                     })
                     .map(|c| Value::Bytes(c.encode()))
                     .collect();
