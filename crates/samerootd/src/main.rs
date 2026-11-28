@@ -1618,6 +1618,10 @@ impl Node {
             "cert.add" => {
                 let cert = SignedCert::decode(req.bytes("cert").ok_or("cert missing")?)
                     .map_err(|e| e.to_string())?;
+                cert.cert
+                    .issuer
+                    .verify(&cert.cert.id(), &cert.sig)
+                    .map_err(|_| "the certificate is not signed by its issuer")?;
                 let mine = self.install_cert(&cert)?;
                 out.insert("forThisNode", Value::Bool(mine))
                     .insert("db", Value::Text(cert.cert.db.to_hex()));
@@ -1949,14 +1953,15 @@ impl Node {
                 let devices: Vec<Value> = certs
                     .into_iter()
                     .filter(|c| {
-                        seen.insert(c.id())
-                            && c.cert.issuer == g.genesis.owner
+                        c.cert.issuer == g.genesis.owner
+                            && g.genesis.owner.verify(&c.cert.id(), &c.sig).is_ok()
                             && c.cert.parent.is_none()
                             && c.cert.not_after > now
                             && !voided.iter().any(|t| match t {
                                 VoidTarget::Cert(id) => *id == c.id(),
                                 VoidTarget::Key(k) => *k == c.cert.subject,
                             })
+                            && seen.insert(c.id())
                     })
                     .map(|c| Value::Bytes(c.encode()))
                     .collect();
