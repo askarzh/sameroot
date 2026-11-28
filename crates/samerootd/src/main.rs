@@ -155,6 +155,20 @@ fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
     Ok(seed)
 }
 
+/// Replaces the key at `path` with a new one, created as [`load_or_create_key`] does.
+/// The new key is complete on disk before it takes the place of the old one.
+fn replace_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
+    let fresh = path.with_extension("key.new");
+    match std::fs::remove_file(&fresh) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let seed = load_or_create_key(&fresh)?;
+    std::fs::rename(&fresh, path)?;
+    Ok(seed)
+}
+
 /// A line-oriented `key value` file (peers, write certificates).
 fn read_pairs(path: &FsPath) -> Vec<(String, String)> {
     std::fs::read_to_string(path)
@@ -324,6 +338,9 @@ struct Node {
     backoff: Mutex<HashMap<Digest, (u32, Instant)>>,
     /// Slots for value fetches running at once.
     fetch_slots: tokio::sync::Semaphore,
+    /// Held while an agent's key and certificate are chosen, so that two writes never
+    /// issue two certificates for one key.
+    agent_identity: Mutex<()>,
 }
 
 impl Node {
@@ -782,6 +799,11 @@ impl Node {
     /// certificate of its own (design 0004 §3: one key per agent, so one agent can
     /// be revoked alone). The agent's certificate is issued by the device, within the
     /// device's own area, for 30 days, and renewed a week before it ends.
+    ///
+    /// An agent has one key in each database, and the key holds at most one
+    /// certificate, so a void of that certificate covers the key. A new certificate
+    /// comes with a new key when the old key already has a certificate. A key with a
+    /// voided certificate is not used again.
     fn writer(&self, db: &Digest, agent: Option<&str>) -> Result<Writer, String> {
         let (subspace, device_cert) = self.write_identity(db)?;
         if let Some(c) = &device_cert
@@ -808,12 +830,24 @@ impl Node {
         {
             return Err(format!("bad agent name {name:?}: use a-z, 0-9, - and _"));
         }
-        let dir = self.home.join("agents");
+        let _identity_guard = self.agent_identity.lock().expect("agent identity");
+        let dir = self.home.join("agents").join(db.to_hex());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let key = SecretKey::from_seed(
-            load_or_create_key(&dir.join(format!("{name}.key"))).map_err(|e| e.to_string())?,
-        );
+        let key_path = dir.join(format!("{name}.key"));
+        let mut key =
+            SecretKey::from_seed(load_or_create_key(&key_path).map_err(|e| e.to_string())?);
         let now = now_ms();
+        let void_targets = self.store().void_targets(db).map_err(|e| e.to_string())?;
+        let certs_of_key: Vec<SignedCert> = self
+            .store()
+            .certs(db)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|c| c.cert.subject == key.public())
+            .collect();
+        let key_is_revoked = certs_of_key
+            .iter()
+            .any(|c| void_targets.contains(&VoidTarget::Cert(c.id())));
         let slot = format!("{}/{name}", db.to_hex());
         let parent = device_cert.as_ref().map(|c| c.id());
         let (area, not_after) = match &device_cert {
@@ -836,17 +870,21 @@ impl Node {
             .and_then(|(_, id)| Digest::from_hex(&id))
             .and_then(|id| self.store().cert(&id).ok().flatten())
             .filter(|c| {
+                let lasts_past_renewal = c.cert.not_after > now.saturating_add(AGENT_RENEW);
+                let renewal_cannot_extend_it = c.cert.not_after >= not_after;
                 c.cert.subject == key.public()
                     && c.cert.parent == parent
                     && c.cert.area == area
-                    // Renewed only when a new one would last longer: under a device
-                    // certificate that ends sooner there is nothing to gain.
-                    && (c.cert.not_after > now.saturating_add(AGENT_RENEW)
-                        || c.cert.not_after >= not_after)
+                    && (lasts_past_renewal || renewal_cannot_extend_it)
+                    && !key_is_revoked
             });
         let cert = match current {
             Some(c) => c,
             None => {
+                if !certs_of_key.is_empty() {
+                    key = SecretKey::from_seed(replace_key(&key_path).map_err(|e| e.to_string())?);
+                    log(format!("agent {name}: new key"));
+                }
                 let c = Cert {
                     issuer: self.device.public(),
                     subject: key.public(),
@@ -859,9 +897,9 @@ impl Node {
                     endpoint: None,
                 }
                 .sign(&self.device);
-                self.store().add_cert(&c).map_err(|e| e.to_string())?;
                 add_pair(&self.home.join("agentcerts"), &slot, &c.id().to_hex(), true)
                     .map_err(|e| e.to_string())?;
+                self.store().add_cert(&c).map_err(|e| e.to_string())?;
                 log(format!(
                     "agent {name} in {}: certificate {}",
                     &db.to_hex()[..12],
@@ -2258,6 +2296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect(),
         ),
         warned: Mutex::new(HashSet::new()),
+        agent_identity: Mutex::new(()),
         synced: Mutex::new(HashSet::new()),
         pinned_at: Mutex::new(
             read_pairs(&home.join("successors"))
