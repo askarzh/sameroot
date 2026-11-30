@@ -349,11 +349,14 @@ section.
 
 Each step is a separate piece of work with its own pull request.
 
-1. **The exchange (§5).**
-   - Three nodes in one test: B has sessions with A and C. A and C get a session with
-     each other. B stops. A writes. C receives the record.
-   - A peer whose `hello` has no `px` receives no `peers` message, and the session
-     continues.
+1. **The exchange (§5).** Done. Tests:
+   - `samerootd/tests/discovery.rs`, `three_nodes_form_a_mesh_and_survive_the_first`:
+     B and C join through A and get a session with each other. A stops. B writes, and C
+     receives the record. C restarts while A is down and finds B again. With
+     `SAMEROOT_DISCOVERY=none` for all nodes, this test fails at the first step.
+   - `a_node_with_the_exchange_off_is_not_named`.
+   - `sameroot-sync/tests/exchange.rs`: a peer without `px` gets no `peers` message and
+     keeps its session; the limits on lists and contacts.
 2. **The blind opening (§4) and the local network (§6).**
    - A holder accepts the blind value and replies. A node that does not hold the
      database drops the stream, and the dialler sends no plain id. A wrong reply closes

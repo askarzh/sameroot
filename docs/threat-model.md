@@ -54,6 +54,10 @@ time, not by the claimed one.
 - The stub of a collected database hands its successor's id to anyone who asks with the
   old id.
 - Invites also carry a node's endpoint id and addresses.
+- With the exchange of peers (design 0005 §5), each peer of a database sees the endpoint
+  ids and addresses of the other peers that take part. It cannot see a node that set
+  `SAMEROOT_DISCOVERY=none`. A hostile peer can name endpoints that do not hold the
+  database: the cost is dials that fail.
 - Use throwaway databases in demos, screenshots and bug reports.
 
 ## Not protected
