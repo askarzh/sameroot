@@ -167,8 +167,12 @@ said in its `me`. In effect, the sender hands out an invite for each of its peer
   sent no `hello` did not show that it holds the database.
 - The sender leaves out the receiver.
 - The sender sends the message after `hello`, and again when the list changes, at most
-  one time in 10 s **(call)**.
+  one time in 10 s **(call)**. A receiver ends the session when two `peers` messages
+  come within 5 s, and when a message has more than 32 items.
 - A message has at most 32 items **(call)**.
+- A named contact replaces a stored one only while this node never had a session with
+  that peer. The contact that a peer says itself, in its own session, always replaces
+  the stored one.
 - A retired database (0004 §8.3) has no exchange.
 
 **The receiver.** It adds each item to the known peers of the database, with the source

@@ -330,3 +330,21 @@ async fn a_large_or_malformed_contact_is_no_contact() {
     );
     assert_eq!(raw.session.peer_contact(), None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_that_come_too_often_end_the_session() {
+    let w = world();
+    let r = replica(&w);
+    let mut raw = raw_session(&r, w.genesis.id(), None).await;
+    raw.peer
+        .send(peers_frame(vec![peer_item(vec![3; 32], "first")]))
+        .await;
+    raw.peer
+        .send(peers_frame(vec![peer_item(vec![4; 32], "second")]))
+        .await;
+    let result = tokio::time::timeout(Duration::from_secs(5), raw.result)
+        .await
+        .expect("the session did not end")
+        .unwrap();
+    assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+}

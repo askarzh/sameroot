@@ -64,6 +64,8 @@ const REDIAL: Duration = Duration::from_secs(15);
 const TARGET_SESSIONS: usize = 8;
 /// How long the dial of one known peer may take.
 const KNOWN_PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Dial errors remembered so that each is logged once; the memory is cleared above it.
+const MAX_LOGGED_DIAL_ERRORS: usize = 4096;
 /// Period of offering each session the other peers of its database.
 const PEER_OFFER_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the node looks for values it should hold and doesn't.
@@ -436,6 +438,11 @@ impl Node {
                 session.offer_peers(others);
             }
             let mut known = self.known.lock().expect("known");
+            for peer in &named {
+                if let Some(invite) = invite_from_offer(&db, peer) {
+                    known.update_from_session(&db, invite);
+                }
+            }
             for (peer, _) in &sessions {
                 known.mark_session(&db, &peer.to_string(), now);
             }
@@ -704,8 +711,8 @@ impl Node {
             return Ok(());
         }
         let mut addr = EndpointAddr::new(id);
-        if let Some(r) = &invite.relay {
-            addr = addr.with_relay_url(r.parse().map_err(|e| format!("relay url: {e}"))?);
+        if let Some(relay) = invite.relay.as_deref().and_then(|r| r.parse().ok()) {
+            addr = addr.with_relay_url(relay);
         }
         for a in &invite.addrs {
             if let Ok(sa) = a.parse() {
@@ -1235,16 +1242,22 @@ impl Node {
                             .map_err(|e| e.to_string())?;
                     }
                 }
-                {
-                    let mut known = self.known.lock().expect("known");
-                    known.copy_to_successor(&db, &child);
-                    known.save_if_due(now_ms()).map_err(|e| e.to_string())?;
-                }
                 child
             }
         };
+        {
+            let mut known = self.known.lock().expect("known");
+            known.copy_to_successor(&db, &child);
+            known.save_if_due(now_ms()).map_err(|e| e.to_string())?;
+        }
         let genesis = self.store().genesis(&child).map_err(|e| e.to_string())?;
         let Some(genesis) = genesis else {
+            let known_of_child = self.known.lock().expect("known").for_db(&child);
+            for peer in known_of_child {
+                let _ =
+                    tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, self.dial(child, &peer.invite))
+                        .await;
+            }
             for (k, inv) in read_pairs(&peers_file) {
                 if k == child.to_hex()
                     && let Ok(i) = Invite::parse(&inv)
@@ -2573,10 +2586,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            let mut known_dials = tokio::task::JoinSet::new();
             for (db, inv) in n.known_peers_to_dial() {
-                let result = tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, n.dial(db, &inv))
-                    .await
-                    .unwrap_or_else(|_| Err("no answer".into()));
+                let n = n.clone();
+                known_dials.spawn(async move {
+                    let result = tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, n.dial(db, &inv))
+                        .await
+                        .unwrap_or_else(|_| Err("no answer".into()));
+                    (db, inv, result)
+                });
+            }
+            if last.len() > MAX_LOGGED_DIAL_ERRORS {
+                last.clear();
+            }
+            while let Some(Ok((db, inv, result))) = known_dials.join_next().await {
                 if let Err(e) = result {
                     let key = format!("{}{}", db.to_hex(), inv.endpoint);
                     if last.get(&key) != Some(&e) {

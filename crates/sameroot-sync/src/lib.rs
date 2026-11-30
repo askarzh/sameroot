@@ -84,7 +84,8 @@ pub const MAX_MISMATCHES: usize = 16;
 pub const MAX_STUB_FORWARDS: usize = 16;
 /// Most peers in one `peers` message; a longer list from a peer is a protocol error.
 pub const MAX_OFFERED_PEERS: usize = 32;
-/// Minimum time between two `peers` messages of one session.
+/// Minimum time between two `peers` messages of one session. A peer that sends two
+/// within half of it breaks the protocol.
 pub const PEERS_INTERVAL: Duration = Duration::from_secs(10);
 /// Largest encoded contact (`me`) that is accepted; a larger one counts as none.
 pub const MAX_CONTACT_BYTES: usize = 1024;
@@ -1080,6 +1081,7 @@ async fn session<V: Values>(
         *peer_contact.lock().expect("peer contact") = Some(contact.clone());
     }
     let mut offer = PeerOffer::default();
+    let mut peers_received_at: Option<Instant> = None;
     let peer_needs_genesis = matches!(get(&peer, "needGenesis")?, Value::Bool(true));
     let mut st = State {
         store: store.clone(),
@@ -1294,6 +1296,10 @@ async fn session<V: Values>(
             }
             "refuse" => return Err(Error::Refused("peer refused".into())),
             "peers" => {
+                if peers_received_at.is_some_and(|at| at.elapsed() < PEERS_INTERVAL / 2) {
+                    return Err(protocol("peers: too often"));
+                }
+                peers_received_at = Some(Instant::now());
                 let peers = offered_peers(&m)?;
                 if exchange.accepts_peers && !peers.is_empty() {
                     let _ = events.send(Event::PeersOffered { db, peers });

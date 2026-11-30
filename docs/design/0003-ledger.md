@@ -333,7 +333,8 @@ inline (item 6). Nodes of the two versions don't talk: `hello` carries the versi
 7. The exchange of peers (design 0005 §5), with no change of the version: `hello` may
    carry `px` (the sender reads `peers`) and `me` (how to reach the sender). To a peer
    that said `px`, a node sends `peers {list: [{id, me}]}`: the other holders that said
-   `me`, at most 32, only a changed list, at most once in 10 s. A peer without `px`
+   `me`, at most 32, only a changed list, at most once in 10 s; two within 5 s end the
+   session. A peer without `px`
    never gets `peers`, because a node of version 0.1.1 ends a session on a message that
    it does not know.
 

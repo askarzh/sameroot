@@ -18,6 +18,8 @@ use sameroot_sync::OfferedPeer;
 pub const MAX_KNOWN_PER_DATABASE: usize = 64;
 /// Least time between two writes of the table when only session times changed.
 pub const SESSION_TIME_SAVE_INTERVAL_MS: u64 = 60_000;
+/// Least time between two writes of the table when entries changed.
+pub const ENTRY_SAVE_INTERVAL_MS: u64 = 10_000;
 
 /// Which kinds of discovery run (`SAMEROOT_DISCOVERY`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,10 +31,11 @@ pub struct DiscoverySettings {
 }
 
 impl DiscoverySettings {
-    /// Reads a comma list of `exchange` and `local`. No value means both; `none`
-    /// means neither. Returns the words it does not know, for a warning.
+    /// Reads a comma list of `exchange` and `local`. No value, or an empty one,
+    /// means both; `none` means neither. Returns the words it does not know, for a
+    /// warning.
     pub fn from_env_value(value: Option<&str>) -> (DiscoverySettings, Vec<String>) {
-        let Some(value) = value else {
+        let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
             return (
                 DiscoverySettings {
                     exchange: true,
@@ -186,7 +189,9 @@ impl KnownPeers {
         }
     }
 
-    /// Adds a peer of `db`, or updates how to reach it. Never adds `own_endpoint`.
+    /// Adds a peer of `db` that another peer named. Never adds `own_endpoint`. A
+    /// named contact replaces the stored one only while this node never had a
+    /// session with that peer: a hostile peer cannot spoil a contact that works.
     /// When the database has [`MAX_KNOWN_PER_DATABASE`] peers, the one with the
     /// oldest session goes. Returns true when the table changed.
     pub fn add(&mut self, db: &Digest, invite: Invite, source: Source, own_endpoint: &str) -> bool {
@@ -198,7 +203,7 @@ impl KnownPeers {
             .iter_mut()
             .find(|p| p.invite.endpoint == invite.endpoint)
         {
-            if known.invite == invite {
+            if known.invite == invite || known.last_session_ms > 0 {
                 return false;
             }
             known.invite = invite;
@@ -221,6 +226,20 @@ impl KnownPeers {
         });
         self.entries_changed = true;
         true
+    }
+
+    /// Stores the contact that a known peer of `db` said itself, in a session with
+    /// this node. It replaces any contact that another peer named.
+    pub fn update_from_session(&mut self, db: &Digest, invite: Invite) {
+        if let Some(known) = self.by_database.get_mut(&db.to_hex()).and_then(|peers| {
+            peers
+                .iter_mut()
+                .find(|p| p.invite.endpoint == invite.endpoint)
+        }) && known.invite != invite
+        {
+            known.invite = invite;
+            self.entries_changed = true;
+        }
     }
 
     /// Notes a session with a known peer of `db` now.
@@ -265,12 +284,15 @@ impl KnownPeers {
         }
     }
 
-    /// Writes the table when entries changed, or when only session times changed
-    /// and [`SESSION_TIME_SAVE_INTERVAL_MS`] passed since the last write.
+    /// Writes the table when entries changed and [`ENTRY_SAVE_INTERVAL_MS`] passed
+    /// since the last write, or when only session times changed and
+    /// [`SESSION_TIME_SAVE_INTERVAL_MS`] passed. Call it again later: a change that is
+    /// not due yet stays pending.
     pub fn save_if_due(&mut self, now_ms: u64) -> std::io::Result<()> {
-        let times_due = self.times_changed
-            && now_ms.saturating_sub(self.saved_at_ms) >= SESSION_TIME_SAVE_INTERVAL_MS;
-        if !self.entries_changed && !times_due {
+        let since_last_write = now_ms.saturating_sub(self.saved_at_ms);
+        let entries_due = self.entries_changed && since_last_write >= ENTRY_SAVE_INTERVAL_MS;
+        let times_due = self.times_changed && since_last_write >= SESSION_TIME_SAVE_INTERVAL_MS;
+        if !entries_due && !times_due {
             return Ok(());
         }
         let mut body = String::new();
@@ -333,6 +355,42 @@ mod tests {
         let (settings, unknown) = DiscoverySettings::from_env_value(None);
         assert!(settings.exchange && settings.local);
         assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn an_empty_setting_means_the_default() {
+        let (settings, unknown) = DiscoverySettings::from_env_value(Some(" "));
+        assert!(settings.exchange && settings.local);
+        assert!(unknown.is_empty());
+    }
+
+    #[test]
+    fn a_named_contact_does_not_replace_one_that_worked() {
+        let db = database(10);
+        let mut table = KnownPeers::load(table_path("spoil"));
+        let good = invite(&db, 11);
+        table.add(&db, good.clone(), Source::Exchange, "");
+        table.mark_session(&db, &good.endpoint, 5);
+        let mut spoiled = good.clone();
+        spoiled.relay = Some("x".into());
+        assert!(!table.add(&db, spoiled.clone(), Source::Exchange, ""));
+        assert_eq!(table.for_db(&db)[0].invite, good);
+        table.update_from_session(&db, spoiled.clone());
+        assert_eq!(table.for_db(&db)[0].invite, spoiled);
+    }
+
+    #[test]
+    fn changed_entries_are_written_at_most_once_in_10_s() {
+        let db = database(12);
+        let path = table_path("rate");
+        let mut table = KnownPeers::load(path.clone());
+        table.add(&db, invite(&db, 13), Source::Exchange, "");
+        table.save_if_due(ENTRY_SAVE_INTERVAL_MS).unwrap();
+        table.add(&db, invite(&db, 14), Source::Exchange, "");
+        table.save_if_due(ENTRY_SAVE_INTERVAL_MS + 1).unwrap();
+        assert_eq!(KnownPeers::load(path.clone()).for_db(&db).len(), 1);
+        table.save_if_due(2 * ENTRY_SAVE_INTERVAL_MS).unwrap();
+        assert_eq!(KnownPeers::load(path).for_db(&db).len(), 2);
     }
 
     #[test]
