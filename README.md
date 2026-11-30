@@ -95,7 +95,7 @@ releases page. Or build from source (Rust 1.91 or later):
 cargo build --release -p samerootd -p sameroot -p sameroot-mcp
 target/release/samerootd &                       # machine A: the node (state in ~/.sameroot)
 target/release/sameroot owner init               # the owner key, kept outside the node
-target/release/sameroot owner create-db notes    # a database; this node may write in it
+target/release/sameroot owner create-db notes    # prints the database id; this node may write in it
 target/release/sameroot put notes/hello "hi"
 target/release/sameroot invite                   # → sameroot:join?v=1&db=…&id=…
 ```
@@ -103,8 +103,16 @@ target/release/sameroot invite                   # → sameroot:join?v=1&db=…&
 ```bash
 target/release/samerootd &                       # machine B
 target/release/sameroot join 'sameroot:join?v=1&db=…'
-target/release/sameroot list                     # A's note, signed by A's device
-target/release/sameroot status                   # the same fingerprint as on A
+target/release/sameroot list --all               # A's note, signed by A's device
+target/release/sameroot status                   # the same fingerprint as on A, and B's device key
+```
+
+B can read now. A plain `list` shows only what B may write, which is nothing yet. To
+let B write in the same memory as A, the owner delegates B's device:
+
+```bash
+target/release/sameroot owner delegate <database id> <B's device key> --name b   # on A: prints a certificate
+target/release/sameroot cert add <certificate>                                   # on B
 ```
 
 A third machine joins with an invite from A or B. The nodes then tell each other their
@@ -115,7 +123,8 @@ peers, so each machine syncs with each other one, also while A is offline.
 **Shared memory for your agents:**
 
 ```bash
-target/release/sameroot-mcp keygen               # the memory key; copy it to your other devices with scp
+target/release/sameroot-mcp keygen               # on A: the memory key, in ~/.sameroot/memory.key
+scp ~/.sameroot/memory.key B:.sameroot/          # the same key on each machine of the memory
 claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
   -- $PWD/target/release/sameroot-mcp
 ```
