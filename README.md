@@ -107,6 +107,9 @@ target/release/sameroot list                     # A's note, signed by A's devic
 target/release/sameroot status                   # the same fingerprint as on A
 ```
 
+A third machine joins with an invite from A or B. The nodes then tell each other their
+peers, so each machine syncs with each other one, also while A is offline.
+
 `scripts/milestone-local.sh` runs a two-node scenario on one machine.
 
 **Shared memory for your agents:**

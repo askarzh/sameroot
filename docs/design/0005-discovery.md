@@ -167,8 +167,12 @@ said in its `me`. In effect, the sender hands out an invite for each of its peer
   sent no `hello` did not show that it holds the database.
 - The sender leaves out the receiver.
 - The sender sends the message after `hello`, and again when the list changes, at most
-  one time in 10 s **(call)**.
+  one time in 10 s **(call)**. A receiver ends the session when two `peers` messages
+  come within 5 s, and when a message has more than 32 items.
 - A message has at most 32 items **(call)**.
+- A named contact replaces a stored one only while this node never had a session with
+  that peer. The contact that a peer says itself, in its own session, always replaces
+  the stored one.
 - A retired database (0004 §8.3) has no exchange.
 
 **The receiver.** It adds each item to the known peers of the database, with the source
@@ -349,11 +353,14 @@ section.
 
 Each step is a separate piece of work with its own pull request.
 
-1. **The exchange (§5).**
-   - Three nodes in one test: B has sessions with A and C. A and C get a session with
-     each other. B stops. A writes. C receives the record.
-   - A peer whose `hello` has no `px` receives no `peers` message, and the session
-     continues.
+1. **The exchange (§5).** Done. Tests:
+   - `samerootd/tests/discovery.rs`, `three_nodes_form_a_mesh_and_survive_the_first`:
+     B and C join through A and get a session with each other. A stops. B writes, and C
+     receives the record. C restarts while A is down and finds B again. With
+     `SAMEROOT_DISCOVERY=none` for all nodes, this test fails at the first step.
+   - `a_node_with_the_exchange_off_is_not_named`.
+   - `sameroot-sync/tests/exchange.rs`: a peer without `px` gets no `peers` message and
+     keeps its session; the limits on lists and contacts.
 2. **The blind opening (§4) and the local network (§6).**
    - A holder accepts the blind value and replies. A node that does not hold the
      database drops the stream, and the dialler sends no plain id. A wrong reply closes

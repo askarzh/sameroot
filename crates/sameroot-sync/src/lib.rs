@@ -6,7 +6,9 @@
 //! [`Values`] trait) and fetches the rest by hash on its own, with iroh-blobs.
 //!
 //! 1. `hello` both ways: protocol version, a nonce, the database, whether the sender
-//!    still needs the genesis, and its clock.
+//!    still needs the genesis, and its clock. Two optional keys serve the exchange of
+//!    peers (design 0005 §5): `px` (the sender reads `peers`) and `me` (how to reach
+//!    the sender, opaque to this crate).
 //! 2. `root` both ways: the ledger root and record count; again when the root
 //!    changes, at most once per second.
 //! 3. A side whose root differs from the peer's **pulls**: `getNodes` by nibble path
@@ -26,6 +28,11 @@
 //!    admitted from another peer) to its sessions at once, as an unrequested
 //!    `records` frame. That is half a round trip instead of a walk; the walk remains
 //!    the way to catch up on everything else.
+//! 7. **Peers:** to a peer whose `hello` had `px`, a session sends the other holders
+//!    that its node offers, as `peers {list: [{id, me}]}`: at most
+//!    [`MAX_OFFERED_PEERS`] items, only when the list changed, and at most once per
+//!    [`PEERS_INTERVAL`]. A peer without `px` (version 0.1.1, or the exchange off)
+//!    never gets one, because it ends a session on a message it does not know.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -75,6 +82,107 @@ pub const RETRY_TICKS: u64 = 5;
 pub const MAX_MISMATCHES: usize = 16;
 /// Most forwards a stub hands out (more than one is already a visible fork).
 pub const MAX_STUB_FORWARDS: usize = 16;
+/// Most peers in one `peers` message; a longer list from a peer is a protocol error.
+pub const MAX_OFFERED_PEERS: usize = 32;
+/// Minimum time between two `peers` messages of one session. A peer that sends two
+/// within half of it breaks the protocol.
+pub const PEERS_INTERVAL: Duration = Duration::from_secs(10);
+/// Largest encoded contact (`me`) that is accepted; a larger one counts as none.
+pub const MAX_CONTACT_BYTES: usize = 1024;
+
+/// What a session tells its peer about the exchange of peers (design 0005 §5).
+#[derive(Clone, Debug, Default)]
+pub struct Exchange {
+    /// Say `px`: this side reads `peers` messages.
+    pub accepts_peers: bool,
+    /// Say `me`: how to reach this side. Opaque here; the node defines it.
+    pub contact: Option<Value>,
+}
+
+impl Exchange {
+    /// No exchange: no `px`, no `me`, and `peers` messages are ignored.
+    pub fn off() -> Exchange {
+        Exchange::default()
+    }
+}
+
+/// A holder of the database, as one session offers it to another node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferedPeer {
+    /// Its endpoint id.
+    pub endpoint: [u8; 32],
+    /// What it said in its `me`.
+    pub contact: Value,
+}
+
+fn valid_contact(contact: &Value) -> bool {
+    cbor::encode(contact).len() <= MAX_CONTACT_BYTES
+}
+
+/// The peers that the node offers through one session, and what went out last.
+#[derive(Default)]
+struct PeerOffer {
+    pending: Option<Vec<OfferedPeer>>,
+    sent: Option<Vec<OfferedPeer>>,
+    sent_at: Option<Instant>,
+}
+
+impl PeerOffer {
+    /// The `peers` message to send now: a changed, non-empty list, at most once per
+    /// [`PEERS_INTERVAL`].
+    fn due(&mut self) -> Option<Value> {
+        let pending = self.pending.as_ref()?;
+        if pending.is_empty() || self.sent.as_ref() == Some(pending) {
+            self.pending = None;
+            return None;
+        }
+        if self.sent_at.is_some_and(|at| at.elapsed() < PEERS_INTERVAL) {
+            return None;
+        }
+        let peers = self.pending.take()?;
+        let list = peers
+            .iter()
+            .take(MAX_OFFERED_PEERS)
+            .map(|peer| {
+                let mut item = Map::new();
+                item.insert("id", Value::Bytes(peer.endpoint.to_vec()))
+                    .insert("me", peer.contact.clone());
+                Value::Map(item)
+            })
+            .collect();
+        self.sent = Some(peers);
+        self.sent_at = Some(Instant::now());
+        let mut message = Map::new();
+        message
+            .insert("t", Value::Text("peers".into()))
+            .insert("list", Value::Array(list));
+        Some(Value::Map(message))
+    }
+}
+
+/// The items of a received `peers` message. A list longer than
+/// [`MAX_OFFERED_PEERS`] is a protocol error; an item with a bad id or contact is
+/// left out.
+fn offered_peers(message: &Map) -> Result<Vec<OfferedPeer>> {
+    let Some(Value::Array(items)) = message.get("list") else {
+        return Err(protocol("peers: list"));
+    };
+    if items.len() > MAX_OFFERED_PEERS {
+        return Err(protocol("peers: too many"));
+    }
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let Value::Map(item) = item else { return None };
+            let Some(Value::Bytes(id)) = item.get("id") else {
+                return None;
+            };
+            let endpoint: [u8; 32] = id.as_slice().try_into().ok()?;
+            let contact = item.get("me").filter(|c| valid_contact(c))?.clone();
+            Some(OfferedPeer { endpoint, contact })
+        })
+        .collect())
+}
 
 /// The node's values by plain BLAKE3 (design 0003 §3). A session reads them to send
 /// small values inline and stores the inline values it receives; everything else
@@ -179,11 +287,20 @@ pub enum Event {
         /// Its size as the signed record states it: fetch nothing larger.
         size: u64,
     },
+    /// The peer named other holders of the database (design 0005 §5). Sent only when
+    /// this side accepts peers; items with a bad id or contact are left out.
+    PeersOffered {
+        /// Database.
+        db: Digest,
+        /// The holders, as the peer named them.
+        peers: Vec<OfferedPeer>,
+    },
 }
 
 enum Control {
     Resync,
     Push(Vec<Digest>),
+    OfferPeers(Vec<OfferedPeer>),
 }
 
 /// Handle to a running session.
@@ -191,6 +308,7 @@ enum Control {
 pub struct Session {
     alive: Arc<AtomicBool>,
     control: mpsc::UnboundedSender<Control>,
+    peer_contact: Arc<Mutex<Option<Value>>>,
 }
 
 impl Session {
@@ -208,6 +326,17 @@ impl Session {
     /// True while the session is running.
     pub fn is_open(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Offers these holders to the peer. The newest list replaces an older one that
+    /// is not sent yet; it goes out only if the peer said `px`.
+    pub fn offer_peers(&self, peers: Vec<OfferedPeer>) -> bool {
+        self.is_open() && self.control.send(Control::OfferPeers(peers)).is_ok()
+    }
+
+    /// What the peer said in `me`, once its `hello` for this database arrived.
+    pub fn peer_contact(&self) -> Option<Value> {
+        self.peer_contact.lock().expect("peer contact").clone()
     }
 }
 
@@ -764,6 +893,7 @@ impl Outbox {
 
 /// Runs a session on `stream` for database `db` until the stream closes.
 /// Hands a [`Session`] to `ready` at once and reports progress on `events`.
+/// Takes no part in the exchange of peers: [`run_with_exchange`] does.
 pub async fn run<S, V>(
     stream: S,
     store: Arc<Mutex<Store>>,
@@ -771,6 +901,23 @@ pub async fn run<S, V>(
     db: Digest,
     events: mpsc::UnboundedSender<Event>,
     ready: tokio::sync::oneshot::Sender<Session>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+    V: Values,
+{
+    run_with_exchange(stream, store, values, db, events, ready, Exchange::off()).await
+}
+
+/// [`run`], with this side's part in the exchange of peers (design 0005 §5).
+pub async fn run_with_exchange<S, V>(
+    stream: S,
+    store: Arc<Mutex<Store>>,
+    values: V,
+    db: Digest,
+    events: mpsc::UnboundedSender<Event>,
+    ready: tokio::sync::oneshot::Sender<Session>,
+    exchange: Exchange,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -785,9 +932,11 @@ where
     };
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
     let alive = Arc::new(AtomicBool::new(true));
+    let peer_contact = Arc::new(Mutex::new(None));
     let _ = ready.send(Session {
         alive: alive.clone(),
         control: control_tx,
+        peer_contact: peer_contact.clone(),
     });
 
     // The writer runs until told to stop, so retained Session handles can't keep it
@@ -835,6 +984,8 @@ where
         &outbox,
         &mut in_rx,
         &mut control_rx,
+        &exchange,
+        &peer_contact,
     )
     .await;
     drop(outbox);
@@ -854,6 +1005,7 @@ where
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session<V: Values>(
     store: &Arc<Mutex<Store>>,
     values: &V,
@@ -862,6 +1014,8 @@ async fn session<V: Values>(
     outbox: &Outbox,
     in_rx: &mut mpsc::Receiver<Result<Value>>,
     control_rx: &mut mpsc::UnboundedReceiver<Control>,
+    exchange: &Exchange,
+    peer_contact: &Mutex<Option<Value>>,
 ) -> Result<()> {
     let send = |v: Value| outbox.send(&v);
     let mut nonce = [0u8; 16];
@@ -885,6 +1039,14 @@ async fn session<V: Values>(
         .insert("db", Value::Bytes(db.0.to_vec()))
         .insert("needGenesis", Value::Bool(!have_genesis))
         .insert("clock", Value::Uint(now_ms()));
+    let exchanges_peers = stub.is_empty();
+    if exchanges_peers && exchange.accepts_peers {
+        hello.insert("px", Value::Bool(true));
+    }
+    if exchanges_peers && let Some(contact) = exchange.contact.as_ref().filter(|c| valid_contact(c))
+    {
+        hello.insert("me", contact.clone());
+    }
     if !stub.is_empty() {
         hello.insert(
             "forwards",
@@ -914,6 +1076,12 @@ async fn session<V: Values>(
         send(Value::Map(msg("refuse")))?;
         return Err(Error::Refused("different database".into()));
     }
+    let peer_accepts_peers = matches!(peer.get("px"), Some(Value::Bool(true)));
+    if let Some(contact) = peer.get("me").filter(|c| valid_contact(c)) {
+        *peer_contact.lock().expect("peer contact") = Some(contact.clone());
+    }
+    let mut offer = PeerOffer::default();
+    let mut peers_received_at: Option<Instant> = None;
     let peer_needs_genesis = matches!(get(&peer, "needGenesis")?, Value::Bool(true));
     let mut st = State {
         store: store.clone(),
@@ -974,6 +1142,10 @@ async fn session<V: Values>(
                 None => return Ok(()),
             },
             Some(c) = control_rx.recv() => {
+                if let Control::OfferPeers(peers) = c {
+                    offer.pending = Some(peers);
+                    continue;
+                }
                 if !ready_to_sync {
                     continue;
                 }
@@ -989,6 +1161,9 @@ async fn session<V: Values>(
             }
             _ = tick.tick() => {
                 ticks += 1;
+                if peer_accepts_peers && exchanges_peers && let Some(m) = offer.due() {
+                    send(m)?;
+                }
                 // Every RETRY_TICKS: ask again for records that came without a
                 // dependency; the peer sends them with their chains and keep lists.
                 if ready_to_sync && ticks.is_multiple_of(RETRY_TICKS) && !st.retry.is_empty() {
@@ -1120,6 +1295,16 @@ async fn session<V: Values>(
                 }
             }
             "refuse" => return Err(Error::Refused("peer refused".into())),
+            "peers" => {
+                if peers_received_at.is_some_and(|at| at.elapsed() < PEERS_INTERVAL / 2) {
+                    return Err(protocol("peers: too often"));
+                }
+                peers_received_at = Some(Instant::now());
+                let peers = offered_peers(&m)?;
+                if exchange.accepts_peers && !peers.is_empty() {
+                    let _ = events.send(Event::PeersOffered { db, peers });
+                }
+            }
             other => return Err(Error::Protocol(format!("unknown message {other}"))),
         }
     }

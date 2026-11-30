@@ -69,6 +69,28 @@ relay when they can't.
 The node trusts the operating system's certificate store and honours `HTTPS_PROXY` /
 `HTTP_PROXY`.
 
+### Finding peers
+
+A node learns its first peer from the invite that it joined with. After that, nodes that
+sync a database tell each other the other holders, and each node keeps them in the file
+`known` of its home (design 0005 §5). Thus nodes that joined through one node also sync
+with each other, and they continue when that node is offline. A node dials known peers
+while a database has fewer than 8 sessions.
+
+```bash
+sameroot status        # a line "known: invite 1, exchange 2" under each database
+sameroot peers         # the known holders, how each was found, the last session
+```
+
+| `SAMEROOT_DISCOVERY` | What the node does |
+|---|---|
+| unset | `exchange,local` |
+| `exchange` | Exchanges peers with the peers of each session |
+| `none` | No exchange: it does not name its peers, its peers do not name it, and it ignores what they name |
+
+`local` (the local network) comes with design 0005 step 2; until then it has no
+effect.
+
 ## More devices
 
 On the owner's machine, delegate the other device for a database, then install the
@@ -189,6 +211,7 @@ Limits of this first version:
 | `SAMEROOT_HOME` | all | The node's home (default `~/.sameroot`) |
 | `SAMEROOT_OWNER_HOME` | `sameroot owner …` | The owner key's home (default `~/.sameroot-owner`) |
 | `SAMEROOT_RELAY` | `samerootd` | Relays: unset (n0's), URLs, or `none` |
+| `SAMEROOT_DISCOVERY` | `samerootd` | Which discovery runs: unset (`exchange,local`), a list, or `none` |
 | `SAMEROOT_BLOB_GC_SECS` | `samerootd` | How often the blob store collects values no put that counts refers to (default 3600; only once a database was retired). Values of voided, negated or expired puts are never fetched |
 | `SAMEROOT_DB` | `sameroot-mcp` | The database id or a prefix |
 | `SAMEROOT_AGENT` | `sameroot-mcp` | The agent's name, for a key of its own |
