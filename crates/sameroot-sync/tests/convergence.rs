@@ -306,7 +306,7 @@ async fn connect(
                             values[r].insert(&v);
                         }
                     }
-                    Event::InSync(_) => {}
+                    Event::InSync(_) | Event::PeersOffered { .. } => {}
                 }
             }
         });

@@ -2344,6 +2344,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // A put without its value: fetch it from the database's peers.
                 Event::MissingValue { db, hash, size } => n.fetch(db, hash, size),
+                Event::PeersOffered { .. } => {}
             }
         }
     });
