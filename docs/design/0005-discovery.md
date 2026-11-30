@@ -1,7 +1,7 @@
 # Design 0005: discovery of the nodes that hold a database
 
-Status: **proposed** (2026-11-30). The owner approved the scope: three steps that do not
-depend on each other. He has not accepted this text. Follows [the vision](../vision.md),
+Status: **accepted by the owner** (2026-11-30), with the recommended answer to each
+decision in §10. Follows [the vision](../vision.md),
 builds on [design 0003](0003-ledger.md) §7 (the replication protocol) and
 [design 0004](0004-authority-and-succession.md) §8 (succession). Written by Claude. A
 fresh reviewer read it as a builder; its four questions are answered here. A choice that
@@ -335,19 +335,15 @@ section.
 | BEP 5 `announce_peer` and `get_peers` | The standard way in BitTorrent | It returns an IPv4 address and a port. iroh cannot dial without an endpoint id, and a node behind NAT has no such address |
 | A tracker server | Simple | A server that the project must run. The crate `iroh-content-discovery` 0.3.0 needs iroh 0.93 |
 
-## 10. Decisions for the owner
+## 10. Decisions of the owner (2026-11-30)
 
-1. **Defaults:** exchange on, local on, public off. Recommended.
-2. **Where the public setting is:** on each node for each database (recommended, no
-   format change), or also as a field in the genesis. A field lets the owner of a
-   database state his intent for all nodes, but it changes the format, and a holder can
-   announce the database anyway.
-3. **The blind opening** is in this design, although the approved scope names three
-   steps. Without it, steps 2 and 3 can give a database id to a party that does not have
-   it.
-4. **The DNS server of Number 0:** it stays as the source of addresses (recommended),
-   or a later step adds addresses in the DHT on one DHT node (§7.1).
-5. **The peer list in the ledger** was not chosen (§9). The owner can reverse that.
+1. **Defaults:** exchange on, local on, public off.
+2. **Where the public setting is:** on each node for each database. No field in the
+   genesis, so no format change.
+3. **The blind opening** with its reply is part of this design.
+4. **The DNS server of Number 0** stays as the source of addresses. Addresses in the DHT
+   are a later step, on one DHT node (§7.1).
+5. **The peer list is not in the ledger** (§9).
 
 ## 11. Order of work and tests
 
