@@ -23,6 +23,9 @@
 //! `SAMEROOT_RELAY` picks the relays (comma-separated URLs), or `none` for direct
 //! connections only (tests, local networks).
 
+mod discovery;
+
+use discovery::{DiscoverySettings, KnownPeers, Source, contact_of, invite_from_offer};
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -48,7 +51,7 @@ use sameroot_core::{
 };
 use sameroot_rpc::{Fields, Invite, err, ok};
 use sameroot_store::{Outcome, Store};
-use sameroot_sync::{Event, Session, Values};
+use sameroot_sync::{Event, Exchange, OfferedPeer, Session, Values};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -57,6 +60,12 @@ const ALPN: &[u8] = b"sameroot/sync/1";
 /// A value a ledger references: its hash and the size its record states.
 type WantedValue = (Digest, u64);
 const REDIAL: Duration = Duration::from_secs(15);
+/// Sessions a database should have; below it the node dials known peers.
+const TARGET_SESSIONS: usize = 8;
+/// How long the dial of one known peer may take.
+const KNOWN_PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Period of offering each session the other peers of its database.
+const PEER_OFFER_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the node looks for values it should hold and doesn't.
 const VALUE_SWEEP: Duration = Duration::from_secs(10);
 /// A fetch that takes longer is dropped; the next one resumes where it stopped.
@@ -312,6 +321,10 @@ struct Node {
     device: SecretKey,
     endpoint: Endpoint,
     sessions: Mutex<Vec<(Digest, EndpointId, Session)>>,
+    /// Which kinds of discovery run (design 0005).
+    discovery: DiscoverySettings,
+    /// The holders of each database that discovery found (design 0005 §5).
+    known: Mutex<KnownPeers>,
     events: mpsc::UnboundedSender<Event>,
     /// Value hashes being fetched now.
     fetching: Mutex<HashSet<Digest>>,
@@ -346,6 +359,118 @@ struct Node {
 impl Node {
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().expect("store mutex")
+    }
+
+    fn is_retired(&self, db: &Digest) -> bool {
+        self.store().retired(db).ok().flatten().is_some()
+    }
+
+    /// What this node says about the exchange of peers in each `hello`.
+    fn exchange(&self) -> Exchange {
+        if !self.discovery.exchange {
+            return Exchange::off();
+        }
+        let addr = self.endpoint.addr();
+        let relay = addr.relay_urls().next().map(|u| u.to_string());
+        let addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+        Exchange {
+            accepts_peers: true,
+            contact: Some(contact_of(relay.as_deref(), &addrs)),
+        }
+    }
+
+    /// Keeps the holders of `db` that a peer named (design 0005 §5).
+    fn learn_peers(&self, db: &Digest, peers: &[OfferedPeer]) {
+        if !self.discovery.exchange || self.is_retired(db) {
+            return;
+        }
+        let own_endpoint = self.endpoint.id().to_string();
+        let mut known = self.known.lock().expect("known");
+        for peer in peers {
+            if let Some(invite) = invite_from_offer(db, peer) {
+                known.add(db, invite, Source::Exchange, &own_endpoint);
+            }
+        }
+        if let Err(e) = known.save_if_due(now_ms()) {
+            log(format!("known peers: {e}"));
+        }
+    }
+
+    /// Offers each session the other peers of its database that said `me`, and
+    /// notes the sessions with known peers.
+    fn exchange_peers(&self) {
+        if !self.discovery.exchange {
+            return;
+        }
+        let open: Vec<(Digest, EndpointId, Session)> = {
+            let mut sessions = self.sessions.lock().expect("sessions");
+            sessions.retain(|(_, _, s)| s.is_open());
+            sessions.clone()
+        };
+        let mut by_database: HashMap<Digest, Vec<(EndpointId, Session)>> = HashMap::new();
+        for (db, peer, session) in open {
+            by_database.entry(db).or_default().push((peer, session));
+        }
+        let now = now_ms();
+        for (db, sessions) in by_database {
+            if self.is_retired(&db) {
+                continue;
+            }
+            let mut named: Vec<OfferedPeer> = Vec::new();
+            for (peer, session) in &sessions {
+                if let Some(contact) = session.peer_contact()
+                    && !named.iter().any(|n| n.endpoint == *peer.as_bytes())
+                {
+                    named.push(OfferedPeer {
+                        endpoint: *peer.as_bytes(),
+                        contact,
+                    });
+                }
+            }
+            for (peer, session) in &sessions {
+                let others = named
+                    .iter()
+                    .filter(|n| n.endpoint != *peer.as_bytes())
+                    .cloned()
+                    .collect();
+                session.offer_peers(others);
+            }
+            let mut known = self.known.lock().expect("known");
+            for (peer, _) in &sessions {
+                known.mark_session(&db, &peer.to_string(), now);
+            }
+        }
+        if let Err(e) = self.known.lock().expect("known").save_if_due(now) {
+            log(format!("known peers: {e}"));
+        }
+    }
+
+    /// Known peers to dial: for each database with fewer than [`TARGET_SESSIONS`]
+    /// sessions, those without a session, the most recent session first.
+    fn known_peers_to_dial(&self) -> Vec<(Digest, Invite)> {
+        if !self.discovery.exchange {
+            return Vec::new();
+        }
+        let databases = self.store().databases().unwrap_or_default();
+        let mut to_dial = Vec::new();
+        for db in databases {
+            if self.is_retired(&db) {
+                continue;
+            }
+            let connected = self.peers(&db);
+            let room = TARGET_SESSIONS.saturating_sub(connected.len());
+            let mut candidates: Vec<_> = self
+                .known
+                .lock()
+                .expect("known")
+                .for_db(&db)
+                .into_iter()
+                .filter(|p| !connected.iter().any(|c| c.to_string() == p.invite.endpoint))
+                .collect();
+            candidates.sort_by_key(|p| std::cmp::Reverse(p.last_session_ms));
+            to_dial.extend(candidates.into_iter().take(room).map(|p| (db, p.invite)));
+        }
+        to_dial
     }
 
     /// The peers this node has a session with for `db`.
@@ -543,13 +668,15 @@ impl Node {
         let node = self.clone();
         tokio::spawn(async move {
             let _keep = keep;
-            match sameroot_sync::run(
+            let exchange = node.exchange();
+            match sameroot_sync::run_with_exchange(
                 stream,
                 node.store.clone(),
                 node.values.clone(),
                 db,
                 node.events.clone(),
                 ready_tx,
+                exchange,
             )
             .await
             {
@@ -1108,6 +1235,11 @@ impl Node {
                             .map_err(|e| e.to_string())?;
                     }
                 }
+                {
+                    let mut known = self.known.lock().expect("known");
+                    known.copy_to_successor(&db, &child);
+                    known.save_if_due(now_ms()).map_err(|e| e.to_string())?;
+                }
                 child
             }
         };
@@ -1535,6 +1667,20 @@ impl Node {
                             .map(|(_, p, _)| Value::Text(p.fmt_short().to_string()))
                             .collect()
                     };
+                    let known_by_source = {
+                        let mut counts = Map::new();
+                        let invites = read_pairs(&self.home.join("peers"))
+                            .iter()
+                            .filter(|(k, _)| *k == db.to_hex())
+                            .count();
+                        counts.insert("invite", Value::Uint(invites as u64));
+                        for (source, count) in
+                            self.known.lock().expect("known").count_by_source(&db)
+                        {
+                            counts.insert(source.as_str(), Value::Uint(count));
+                        }
+                        Value::Map(counts)
+                    };
                     let retired = self.store().retired(&db).map_err(|e| e.to_string())?;
                     let successor = self.pinned.lock().expect("pinned").get(&db).copied();
                     let followed = self.followed.lock().expect("followed").contains_key(&db);
@@ -1582,6 +1728,7 @@ impl Node {
                         .insert("valuesMissing", Value::Uint(missing))
                         .insert("valuesWrongSize", Value::Uint(wrong_size))
                         .insert("peers", Value::Array(peers))
+                        .insert("known", known_by_source)
                         .insert(
                             "writesAs",
                             Value::Text(match subspace {
@@ -1626,6 +1773,25 @@ impl Node {
                 out.insert("forThisNode", Value::Bool(mine))
                     .insert("db", Value::Text(cert.cert.db.to_hex()));
                 self.resync(&cert.cert.db);
+            }
+            "peers" => {
+                let db = self.resolve_db(&req)?;
+                let known: Vec<Value> = self
+                    .known
+                    .lock()
+                    .expect("known")
+                    .for_db(&db)
+                    .into_iter()
+                    .map(|peer| {
+                        let mut item = Map::new();
+                        item.insert("endpoint", Value::Text(peer.invite.endpoint))
+                            .insert("source", Value::Text(peer.source.as_str().into()))
+                            .insert("lastSession", Value::Uint(peer.last_session_ms));
+                        Value::Map(item)
+                    })
+                    .collect();
+                out.insert("db", Value::Text(db.to_hex()))
+                    .insert("peers", Value::Array(known));
             }
             "invite" => {
                 let db = self.resolve_db(&req)?;
@@ -2274,6 +2440,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         log("no home relay after 10 s; continuing with direct addresses only");
     }
+    let (discovery, unknown_discovery_words) =
+        DiscoverySettings::from_env_value(std::env::var("SAMEROOT_DISCOVERY").ok().as_deref());
+    if !unknown_discovery_words.is_empty() {
+        log(format!(
+            "SAMEROOT_DISCOVERY: unknown word(s) {}; known are exchange, local, none",
+            unknown_discovery_words.join(", ")
+        ));
+    }
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let node = Arc::new(Node {
         home: home.clone(),
@@ -2283,6 +2457,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         device,
         endpoint,
         sessions: Mutex::new(Vec::new()),
+        discovery,
+        known: Mutex::new(KnownPeers::load(home.join("known"))),
         events: events_tx,
         fetching: Mutex::new(HashSet::new()),
         held,
@@ -2344,7 +2520,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // A put without its value: fetch it from the database's peers.
                 Event::MissingValue { db, hash, size } => n.fetch(db, hash, size),
-                Event::PeersOffered { .. } => {}
+                Event::PeersOffered { db, peers } => n.learn_peers(&db, &peers),
             }
         }
     });
@@ -2365,7 +2541,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Redial peers from invites.
+    // The exchange of peers (design 0005 §5).
+    let n = node.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PEER_OFFER_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            n.exchange_peers();
+        }
+    });
+
+    // Redial peers from invites, then known peers.
     let n = node.clone();
     tokio::spawn(async move {
         let mut last: HashMap<String, String> = HashMap::new();
@@ -2380,6 +2567,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if last.get(&key) != Some(&e) {
                         log(format!(
                             "dial {}: {e}",
+                            &inv.endpoint[..inv.endpoint.len().min(10)]
+                        ));
+                        last.insert(key, e);
+                    }
+                }
+            }
+            for (db, inv) in n.known_peers_to_dial() {
+                let result = tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, n.dial(db, &inv))
+                    .await
+                    .unwrap_or_else(|_| Err("no answer".into()));
+                if let Err(e) = result {
+                    let key = format!("{}{}", db.to_hex(), inv.endpoint);
+                    if last.get(&key) != Some(&e) {
+                        log(format!(
+                            "dial known peer {}: {e}",
                             &inv.endpoint[..inv.endpoint.len().min(10)]
                         ));
                         last.insert(key, e);

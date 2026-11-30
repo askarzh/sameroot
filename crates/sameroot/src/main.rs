@@ -30,6 +30,8 @@ node:
                                   (--all: every subspace, strangers' included)
   invite                          print an invite to the database
   join <invite>                   replicate a database through a peer
+  peers                           the known holders of the database, and how each
+                                  was found
   cert add <hex>                  install a delegation certificate
   late [--resubmit]               this node's writes that reached a succeeded database
                                   after its cut; --resubmit writes them anew in the
@@ -282,6 +284,16 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         String::new()
                     }
                 );
+                if let Some(Value::Map(known)) = d.get("known") {
+                    let by_source: Vec<String> = known
+                        .iter()
+                        .filter_map(|(source, count)| match count {
+                            Value::Uint(n) => Some(format!("{source} {n}")),
+                            _ => None,
+                        })
+                        .collect();
+                    println!("          known: {}", by_source.join(", "));
+                }
                 if d.uint("retired").is_some() {
                     println!("          retired: only its stub is kept");
                 } else if let Some(next) = d.text("successor") {
@@ -362,6 +374,21 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     Some(n) if n > offset => offset = n,
                     _ => break,
                 }
+            }
+        }
+        ["peers"] => {
+            let r = rpc(with_db(request("peers")))?;
+            for p in r.list("peers").unwrap_or(&[]) {
+                let Value::Map(p) = p else { continue };
+                let last = match p.uint("lastSession").unwrap_or(0) {
+                    0 => "never".to_owned(),
+                    ms => format!("{} s ago", now_ms().saturating_sub(ms) / 1000),
+                };
+                println!(
+                    "{}  {:<8}  last session {last}",
+                    short(p.text("endpoint").unwrap_or("?"), 16),
+                    p.text("source").unwrap_or("?"),
+                );
             }
         }
         ["invite"] => println!(
