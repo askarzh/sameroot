@@ -361,12 +361,14 @@ Each step is a separate piece of work with its own pull request.
    - `a_node_with_the_exchange_off_is_not_named`.
    - `sameroot-sync/tests/exchange.rs`: a peer without `px` gets no `peers` message and
      keeps its session; the limits on lists and contacts.
-2. **The blind opening (§4) and the local network (§6).**
-   - A holder accepts the blind value and replies. A node that does not hold the
-     database drops the stream, and the dialler sends no plain id. A wrong reply closes
-     the stream. The value for another pair of endpoints does not match.
-   - Two nodes in one network segment find each other with relays off. Where the CI
-     network does not pass multicast, this check is manual.
+2. **The blind opening (§4) and the local network (§6).** Done. Tests:
+   - `samerootd/src/discovery.rs`, `a_blind_opening_is_bound_to_the_database_and_both_endpoints`.
+   - `samerootd/tests/discovery.rs`,
+     `holders_in_one_network_find_each_other_and_a_stranger_learns_nothing`: two nodes
+     that hold one database, with no invite and no exchange, find each other through
+     mDNS with relays off and sync; a third node with another database never sees the
+     id. It runs on the CI runner; where a network does not pass multicast, this check is
+     manual.
 3. **Public discovery (§7).** The spike first. Then tests on `mainline::Testnet`: a node
    with a pending join of the database id finds a holder, gets the genesis and syncs.
    Addresses come from `me` data or are given directly in the test, because the test has

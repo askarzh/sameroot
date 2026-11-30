@@ -25,13 +25,19 @@
 
 mod discovery;
 
-use discovery::{DiscoverySettings, KnownPeers, Source, contact_of, invite_from_offer};
+use discovery::{
+    DiscoverySettings, KnownPeers, Source, blind_opening, blind_reply, contact_of,
+    invite_from_address, invite_from_offer,
+};
+use iroh::address_lookup::AddrFilter;
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio_stream::StreamExt as _;
 
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
@@ -66,6 +72,13 @@ const TARGET_SESSIONS: usize = 8;
 const KNOWN_PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Dial errors remembered so that each is logged once; the memory is cleared above it.
 const MAX_LOGGED_DIAL_ERRORS: usize = 4096;
+/// The error of a blind dial to a node that does not hold the database: normal in
+/// the local network, so it is not logged.
+const NOT_A_HOLDER: &str = "the peer does not hold the database";
+/// Most endpoints from mDNS that a node keeps; announcements beyond it are ignored.
+const MAX_LOCAL_PEERS: usize = 64;
+/// The mDNS service name: only Sameroot nodes see each other (design 0005 §6).
+const MDNS_SERVICE_NAME: &str = "sameroot";
 /// Period of offering each session the other peers of its database.
 const PEER_OFFER_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the node looks for values it should hold and doesn't.
@@ -327,6 +340,10 @@ struct Node {
     discovery: DiscoverySettings,
     /// The holders of each database that discovery found (design 0005 §5).
     known: Mutex<KnownPeers>,
+    /// The endpoints that mDNS sees now, with their newest addresses (design 0005 §6).
+    local_peers: Mutex<HashMap<EndpointId, EndpointAddr>>,
+    /// Local endpoints that answered a blind opening as not a holder, by database.
+    local_refusals: Mutex<HashSet<(EndpointId, Digest)>>,
     events: mpsc::UnboundedSender<Event>,
     /// Value hashes being fetched now.
     fetching: Mutex<HashSet<Digest>>,
@@ -455,7 +472,7 @@ impl Node {
     /// Known peers to dial: for each database with fewer than [`TARGET_SESSIONS`]
     /// sessions, those without a session, the most recent session first.
     fn known_peers_to_dial(&self) -> Vec<(Digest, Invite)> {
-        if !self.discovery.exchange {
+        if !self.discovery.exchange && !self.discovery.local {
             return Vec::new();
         }
         let databases = self.store().databases().unwrap_or_default();
@@ -740,29 +757,163 @@ impl Node {
         Ok(())
     }
 
+    /// Dials a peer that discovery found, with the blind opening (design 0005 §4): the
+    /// database id is said only after the peer proved that it holds the database.
+    async fn dial_blind(self: &Arc<Self>, db: Digest, addr: EndpointAddr) -> Result<(), String> {
+        let id = addr.id;
+        if self.connected(&db, &id) {
+            return Ok(());
+        }
+        let conn = self
+            .endpoint
+            .connect(addr, ALPN)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("open stream: {e}"))?;
+        let own = *self.endpoint.id().as_bytes();
+        send.write_all(&blind_opening(&db, &own, id.as_bytes()))
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let mut reply = [0u8; 32];
+        match tokio::time::timeout(HELLO_TIMEOUT, recv.read_exact(&mut reply)).await {
+            Ok(Ok(_)) => {}
+            _ => return Err(NOT_A_HOLDER.into()),
+        }
+        if reply != blind_reply(&db, id.as_bytes(), &own) {
+            return Err("wrong reply to the blind opening".into());
+        }
+        log(format!(
+            "connected to {} for {} (blind opening)",
+            id.fmt_short(),
+            &db.to_hex()[..12]
+        ));
+        self.spawn_session(db, id, tokio::io::join(recv, send), conn);
+        Ok(())
+    }
+
+    /// The database whose blind opening from `dialer` is `opening`, if this node holds
+    /// it.
+    fn database_of_blind_opening(&self, opening: &[u8; 32], dialer: &EndpointId) -> Option<Digest> {
+        let own = *self.endpoint.id().as_bytes();
+        let databases = self.store().databases().ok()?;
+        databases
+            .into_iter()
+            .find(|db| blind_opening(db, dialer.as_bytes(), &own) == *opening)
+    }
+
+    /// Notes an endpoint that mDNS announced, with its newest addresses. Returns true
+    /// for an endpoint that was not in the table; at most [`MAX_LOCAL_PEERS`] are kept.
+    fn local_peer_seen(&self, addr: EndpointAddr) -> bool {
+        if addr.id == self.endpoint.id() {
+            return false;
+        }
+        let mut local = self.local_peers.lock().expect("local peers");
+        if let Some(known) = local.get_mut(&addr.id) {
+            *known = addr;
+            return false;
+        }
+        if local.len() >= MAX_LOCAL_PEERS {
+            return false;
+        }
+        local.insert(addr.id, addr);
+        true
+    }
+
+    /// Forgets an endpoint that mDNS no longer sees, and its refusals.
+    fn local_peer_expired(&self, endpoint: &EndpointId) {
+        self.local_peers
+            .lock()
+            .expect("local peers")
+            .remove(endpoint);
+        self.local_refusals
+            .lock()
+            .expect("local refusals")
+            .retain(|(e, _)| e != endpoint);
+    }
+
+    fn local_peer_addresses(&self) -> Vec<EndpointAddr> {
+        self.local_peers
+            .lock()
+            .expect("local peers")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Tries a peer that mDNS found: one blind dial for each database here that has
+    /// no session with it and that it has not refused. A peer that holds a database
+    /// goes into the known peers as `local`; a refusal is kept until mDNS expires the
+    /// peer, so a database added later is still tried.
+    async fn try_local_peer(self: Arc<Self>, addr: EndpointAddr) {
+        let databases = self.store().databases().unwrap_or_default();
+        let own_endpoint = self.endpoint.id().to_string();
+        for db in databases {
+            let refused = self
+                .local_refusals
+                .lock()
+                .expect("local refusals")
+                .contains(&(addr.id, db));
+            if refused || self.is_retired(&db) || self.connected(&db, &addr.id) {
+                continue;
+            }
+            let dialled =
+                tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, self.dial_blind(db, addr.clone()))
+                    .await;
+            match dialled {
+                Ok(Ok(())) => {
+                    let mut known = self.known.lock().expect("known");
+                    known.add(
+                        &db,
+                        invite_from_address(&db, &addr),
+                        Source::Local,
+                        &own_endpoint,
+                    );
+                    if let Err(e) = known.save_if_due(now_ms()) {
+                        log(format!("known peers: {e}"));
+                    }
+                }
+                Ok(Err(e)) if e == NOT_A_HOLDER => {
+                    self.local_refusals
+                        .lock()
+                        .expect("local refusals")
+                        .insert((addr.id, db));
+                }
+                Ok(Err(e)) => log(format!("local peer {}: {e}", addr.id.fmt_short())),
+                Err(_) => {}
+            }
+        }
+    }
+
     /// Serves a ledger connection: one session per stream, until it closes.
     async fn serve_connection(self: Arc<Self>, conn: Connection) {
         let peer = conn.remote_id();
         loop {
-            let (send, mut recv) = match conn.accept_bi().await {
+            let (mut send, mut recv) = match conn.accept_bi().await {
                 Ok(s) => s,
                 Err(_) => return,
             };
-            let mut db = [0u8; 32];
-            // A peer that opens a stream and says nothing doesn't hold it.
-            match tokio::time::timeout(HELLO_TIMEOUT, recv.read_exact(&mut db)).await {
+            let mut opening = [0u8; 32];
+            match tokio::time::timeout(HELLO_TIMEOUT, recv.read_exact(&mut opening)).await {
                 Ok(Ok(_)) => {}
                 _ => continue,
             }
-            let db = Digest(db);
-            let known = self.store().genesis(&db).ok().flatten().is_some();
-            if !known {
+            let plain = Digest(opening);
+            let held_plainly = self.store().genesis(&plain).ok().flatten().is_some();
+            let (db, blind) = if held_plainly {
+                (plain, false)
+            } else if let Some(db) = self.database_of_blind_opening(&opening, &peer) {
+                (db, true)
+            } else {
                 log(format!(
-                    "{} asked for an unknown database",
-                    peer.fmt_short()
+                    "{} opened with {}…, which matches no database here",
+                    peer.fmt_short(),
+                    &plain.to_hex()[..12]
                 ));
-                continue; // dropping the streams refuses
-            }
+                continue;
+            };
             // One session per database and peer, and a cap on all of them: each
             // session may queue up to the outbox cap, and every push fans out to all.
             if self.connected(&db, &peer) {
@@ -774,6 +925,12 @@ impl Node {
                     peer.fmt_short()
                 ));
                 continue;
+            }
+            if blind {
+                let reply = blind_reply(&db, self.endpoint.id().as_bytes(), peer.as_bytes());
+                if send.write_all(&reply).await.is_err() {
+                    continue;
+                }
             }
             log(format!("{} syncs {}", peer.fmt_short(), &db.to_hex()[..12]));
             self.spawn_session(db, peer, tokio::io::join(recv, send), conn.clone());
@@ -2472,6 +2629,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sessions: Mutex::new(Vec::new()),
         discovery,
         known: Mutex::new(KnownPeers::load(home.join("known"))),
+        local_peers: Mutex::new(HashMap::new()),
+        local_refusals: Mutex::new(HashSet::new()),
         events: events_tx,
         fetching: Mutex::new(HashSet::new()),
         held,
@@ -2554,6 +2713,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // The local network (design 0005 §6): announce this endpoint with its direct
+    // addresses only, and try each endpoint found, once until mDNS expires it.
+    if node.discovery.local {
+        match MdnsAddressLookup::builder()
+            .service_name(MDNS_SERVICE_NAME)
+            .addr_filter(AddrFilter::ip_only())
+            .build(node.endpoint.id())
+        {
+            Ok(mdns) => {
+                match node.endpoint.address_lookup() {
+                    Ok(services) => services.add(mdns.clone()),
+                    Err(e) => log(format!("local discovery: {e}")),
+                }
+                log("local discovery: on (mDNS)");
+                let n = node.clone();
+                tokio::spawn(async move {
+                    let mut events = mdns.subscribe().await;
+                    while let Some(event) = events.next().await {
+                        match event {
+                            DiscoveryEvent::Discovered { endpoint_info, .. } => {
+                                let addr = endpoint_info.into_endpoint_addr();
+                                if n.local_peer_seen(addr.clone()) {
+                                    tokio::spawn(n.clone().try_local_peer(addr));
+                                }
+                            }
+                            DiscoveryEvent::Expired { endpoint_id } => {
+                                n.local_peer_expired(&endpoint_id);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            Err(e) => log(format!("local discovery: {e}")),
+        }
+    }
+
     // The exchange of peers (design 0005 §5).
     let n = node.clone();
     tokio::spawn(async move {
@@ -2611,6 +2807,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            let mut local_tries = tokio::task::JoinSet::new();
+            for addr in n.local_peer_addresses() {
+                local_tries.spawn(n.clone().try_local_peer(addr));
+            }
+            while local_tries.join_next().await.is_some() {}
             tokio::time::sleep(REDIAL).await;
         }
     });

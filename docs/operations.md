@@ -86,10 +86,15 @@ sameroot peers         # the known holders, how each was found, the last session
 |---|---|
 | unset | `exchange,local` |
 | `exchange` | Exchanges peers with the peers of each session |
-| `none` | No exchange: it does not name its peers, its peers do not name it, and it ignores what they name |
+| `local` | Finds holders in the local network with mDNS |
+| `none` | Neither: it does not name its peers, its peers do not name it, it ignores what they name, and it does not announce itself in the local network |
 
-`local` (the local network) comes with design 0005 step 2; until then it has no
-effect.
+With `local`, two machines in one network that hold the same database find each other
+with no invite, no relay and no internet (design 0005 §6). The node announces its
+endpoint id and its local addresses under the mDNS name `_sameroot._udp.local`. It
+dials each node that it finds with a blind opening: a node that does not hold the
+database never learns its id. Many container, virtual-machine and office networks do
+not pass multicast; there `local` finds nothing.
 
 ## More devices
 
