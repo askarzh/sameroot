@@ -58,6 +58,10 @@ time, not by the claimed one.
   ids and addresses of the other peers that take part. It cannot see a node that set
   `SAMEROOT_DISCOVERY=none`. A hostile peer can name endpoints that do not hold the
   database: the cost is dials that fail.
+- With local discovery (design 0005 §6), the local network sees that a machine runs
+  Sameroot, its endpoint id and its local addresses. It does not see which databases
+  the machine holds: a found node is dialled with a blind opening, which only a holder
+  of the database can compute and answer, and the id is said only after the answer.
 - Use throwaway databases in demos, screenshots and bug reports.
 
 ## Not protected

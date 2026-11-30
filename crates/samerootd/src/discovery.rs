@@ -111,6 +111,9 @@ pub fn invite_from_offer(db: &Digest, peer: &OfferedPeer) -> Option<Invite> {
 pub enum Source {
     /// A peer of a peer named it (design 0005 §5).
     Exchange,
+    /// mDNS found it in the local network, and it showed that it holds the database
+    /// (design 0005 §6).
+    Local,
 }
 
 impl Source {
@@ -118,6 +121,7 @@ impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Exchange => "exchange",
+            Source::Local => "local",
         }
     }
 
@@ -125,8 +129,40 @@ impl Source {
     pub fn parse(name: &str) -> Option<Source> {
         match name {
             "exchange" => Some(Source::Exchange),
+            "local" => Some(Source::Local),
             _ => None,
         }
+    }
+}
+
+/// The 32 bytes that open a stream to a peer found by discovery, in place of the
+/// database id (design 0005 §4). Only a holder of the database can compute them, and
+/// they are bound to the two endpoints.
+pub fn blind_opening(db: &Digest, dialer: &[u8; 32], acceptor: &[u8; 32]) -> [u8; 32] {
+    derive_for_pair("sameroot 1 open", db, dialer, acceptor)
+}
+
+/// The 32 bytes that an acceptor sends back after it matched a [`blind_opening`]: the
+/// proof that it holds the database, before the dialler says the database id.
+pub fn blind_reply(db: &Digest, acceptor: &[u8; 32], dialer: &[u8; 32]) -> [u8; 32] {
+    derive_for_pair("sameroot 1 open reply", db, acceptor, dialer)
+}
+
+fn derive_for_pair(context: &str, db: &Digest, first: &[u8; 32], second: &[u8; 32]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(96);
+    input.extend_from_slice(&db.0);
+    input.extend_from_slice(first);
+    input.extend_from_slice(second);
+    Digest::derive(context, &input).0
+}
+
+/// An invite to `db` through an endpoint that the local network announced.
+pub fn invite_from_address(db: &Digest, addr: &iroh::EndpointAddr) -> Invite {
+    Invite {
+        db: db.to_hex(),
+        endpoint: addr.id.to_string(),
+        relay: addr.relay_urls().next().map(|u| u.to_string()),
+        addrs: addr.ip_addrs().map(|a| a.to_string()).collect(),
     }
 }
 
@@ -348,6 +384,33 @@ mod tests {
         let path = dir.join("known");
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn a_blind_opening_is_bound_to_the_database_and_both_endpoints() {
+        let (db, other_db) = (database(20), database(21));
+        let (dialer, acceptor, third) = (
+            *endpoint(22).as_bytes(),
+            *endpoint(23).as_bytes(),
+            *endpoint(24).as_bytes(),
+        );
+        let opening = blind_opening(&db, &dialer, &acceptor);
+        assert_eq!(opening, blind_opening(&db, &dialer, &acceptor));
+        assert_ne!(opening, db.0);
+        assert_ne!(opening, blind_opening(&other_db, &dialer, &acceptor));
+        assert_ne!(opening, blind_opening(&db, &acceptor, &dialer));
+        assert_ne!(opening, blind_opening(&db, &third, &acceptor));
+        assert_ne!(opening, blind_reply(&db, &acceptor, &dialer));
+        assert_ne!(
+            blind_reply(&db, &acceptor, &dialer),
+            blind_reply(&db, &third, &dialer)
+        );
+    }
+
+    #[test]
+    fn local_is_a_source_of_its_own() {
+        assert_eq!(Source::parse(Source::Local.as_str()), Some(Source::Local));
+        assert_ne!(Source::Local.as_str(), Source::Exchange.as_str());
     }
 
     #[test]

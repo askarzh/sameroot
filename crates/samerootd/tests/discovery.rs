@@ -132,3 +132,52 @@ fn a_node_with_the_exchange_off_is_not_named() {
     assert_eq!(known_from(&d, &db, "exchange"), 0);
     assert_eq!(peer_sessions(&d, &db), 1);
 }
+
+fn add_database(node: &Daemon, owner: &SecretKey, genesis: &SignedGenesis) {
+    let mut m = request("db.add");
+    m.insert("genesis", Value::Bytes(genesis.encode())).insert(
+        "cert",
+        Value::Bytes(delegate(owner, genesis.id(), node.device()).encode()),
+    );
+    node.call(m);
+}
+
+fn local_only() -> (String, String) {
+    ("SAMEROOT_DISCOVERY".to_owned(), "local".to_owned())
+}
+
+#[test]
+fn holders_in_one_network_find_each_other_and_a_stranger_learns_nothing() {
+    let owner = SecretKey::from_seed([0x63; 32]);
+    let (mut a, mut b, mut stranger) = (Daemon::new(), Daemon::new(), Daemon::new());
+    for node in [&mut a, &mut b, &mut stranger] {
+        node.env.push(local_only());
+        node.start();
+    }
+    let shared = database(&owner, 1 << 20);
+    let db = shared.id();
+    add_database(&a, &owner, &shared);
+    add_database(&b, &owner, &shared);
+    let other_owner = SecretKey::from_seed([0x64; 32]);
+    add_database(&stranger, &other_owner, &database(&other_owner, 1 << 20));
+
+    a.put("notes/local", b"found through mDNS");
+    let writer = owner.public();
+    wait_for(
+        "B receives A's write with no invite",
+        90,
+        || b.get(&writer, "notes/local").is_some(),
+        &[&a, &b, &stranger],
+    );
+    wait_for(
+        "A and B keep each other as local peers",
+        30,
+        || known_from(&a, &db, "local") + known_from(&b, &db, "local") >= 1,
+        &[&a, &b],
+    );
+    assert!(db_status(&stranger, &db).is_none());
+    assert!(
+        !stranger.log().contains(&db.to_hex()[..12]),
+        "the stranger saw the database id"
+    );
+}

@@ -42,6 +42,7 @@ impl Daemon {
         let child = Command::new(env!("CARGO_BIN_EXE_samerootd"))
             .env("SAMEROOT_HOME", &self.home)
             .env("SAMEROOT_RELAY", "none")
+            .env("SAMEROOT_DISCOVERY", "exchange")
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdout(Stdio::null())
             .stderr(log)
