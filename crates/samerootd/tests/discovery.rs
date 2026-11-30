@@ -175,9 +175,37 @@ fn holders_in_one_network_find_each_other_and_a_stranger_learns_nothing() {
         || known_from(&a, &db, "local") + known_from(&b, &db, "local") >= 1,
         &[&a, &b],
     );
+    wait_for(
+        "the stranger gets an opening",
+        30,
+        || stranger.log().contains("matches no database here"),
+        &[&a, &b, &stranger],
+    );
     assert!(db_status(&stranger, &db).is_none());
     assert!(
         !stranger.log().contains(&db.to_hex()[..12]),
         "the stranger saw the database id"
+    );
+}
+
+#[test]
+fn a_database_added_after_discovery_is_still_tried() {
+    let owner = SecretKey::from_seed([0x65; 32]);
+    let (mut a, mut b) = (Daemon::new(), Daemon::new());
+    for node in [&mut a, &mut b] {
+        node.env.push(local_only());
+        node.start();
+    }
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let shared = database(&owner, 1 << 20);
+    add_database(&a, &owner, &shared);
+    add_database(&b, &owner, &shared);
+    a.put("notes/later", b"a database that came after mDNS");
+    let writer = owner.public();
+    wait_for(
+        "B receives A's write in a database added after discovery",
+        90,
+        || b.get(&writer, "notes/later").is_some(),
+        &[&a, &b],
     );
 }
