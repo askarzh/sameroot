@@ -22,6 +22,11 @@
 //!   signs its writes with a key of its own, certified by the device.
 //! - `SAMEROOT_PLAIN_NAMES=1`: store key names as they are (values are still sealed).
 //! - `SAMEROOT_ALLOW_PLAINTEXT=1`: write unsealed values when there is no key.
+//! - `SAMEROOT_SUBSPACE=shared`: use the shared subspace, for databases whose rules let
+//!   many writers write there (`public-shared`, `shared-writers`,
+//!   `namespace-per-writer`). Each agent writes under `agents/<its key>/`, signed by a
+//!   key of its own that has no certificate; `memory_get`, `memory_provenance` and
+//!   `memory_list` take a `writer` to read another agent's keys.
 
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
@@ -57,6 +62,11 @@ struct Ctx {
     allow_plaintext: bool,
     db_prefix: String,
     db: RefCell<Option<[u8; 32]>>,
+    /// `SAMEROOT_SUBSPACE=shared`: keys live in the shared subspace, under
+    /// `agents/<writer key>/`.
+    shared: bool,
+    /// This agent's key in the shared subspace, once the node told it.
+    own_writer: RefCell<Option<String>>,
 }
 
 /// A value as read back: the name it was stored under, the value, and how it was
@@ -167,6 +177,47 @@ impl Ctx {
         Ok(d)
     }
 
+    /// The writer whose keys a request is about, as 64 hex digits: `writer` when
+    /// given, otherwise this agent's own key in the shared subspace.
+    fn writer_hex(&self, writer: Option<&str>, rpc: Rpc) -> Result<String, String> {
+        if let Some(w) = writer {
+            if w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(w.to_ascii_lowercase());
+            }
+            return Err("`writer` must be a key of 64 hex digits, or `all` in memory_list".into());
+        }
+        if let Some(own) = self.own_writer.borrow().clone() {
+            return Ok(own);
+        }
+        let own = rpc(request("agent.key"))?
+            .text("key")
+            .ok_or("the node did not give this agent's key")?
+            .to_owned();
+        *self.own_writer.borrow_mut() = Some(own.clone());
+        Ok(own)
+    }
+
+    /// The prefix of a writer's keys: `agents/<writer>/` in the shared subspace,
+    /// nothing otherwise.
+    fn namespace(&self, writer: Option<&str>, rpc: Rpc) -> Result<String, String> {
+        if !self.shared {
+            return Ok(String::new());
+        }
+        Ok(format!("agents/{}/", self.writer_hex(writer, rpc)?))
+    }
+
+    /// Adds what selects the shared subspace to a node request.
+    fn in_subspace(&self, mut m: Map, writes: bool) -> Map {
+        if self.shared {
+            if writes {
+                m.insert("shared", Value::Bool(true));
+            } else {
+                m.insert("subspace", Value::Text("shared".into()));
+            }
+        }
+        m
+    }
+
     /// The key that hides names, if names are hidden.
     fn hider(&self) -> Option<&MemoryKey> {
         self.key.as_ref().filter(|_| self.hide_names)
@@ -255,13 +306,21 @@ impl Ctx {
     /// The node's entry for `name`: under its hidden path first, then under the plain
     /// name (written before names were hidden). Deleted entries count only if
     /// `deleted_ok`.
-    fn find(&self, name: &str, deleted_ok: bool, rpc: Rpc) -> Result<Option<Map>, String> {
-        let mut paths = vec![self.stored_path(name)];
-        if paths[0] != name {
-            paths.push(name.to_owned());
+    fn find(
+        &self,
+        name: &str,
+        deleted_ok: bool,
+        writer: Option<&str>,
+        rpc: Rpc,
+    ) -> Result<Option<Map>, String> {
+        let namespace = self.namespace(writer, rpc)?;
+        let mut paths = vec![format!("{namespace}{}", self.stored_path(name))];
+        let plain = format!("{namespace}{name}");
+        if paths[0] != plain {
+            paths.push(plain);
         }
         for path in paths {
-            let mut m = request("get");
+            let mut m = self.in_subspace(request("get"), false);
             m.insert("path", Value::Text(path));
             // The first path that has an entry decides, deleted or not: a name deleted
             // under its hidden path must not come back from an older plain one.
@@ -276,14 +335,22 @@ impl Ctx {
     /// The JSON for an entry. `name` is the name asked for, when known.
     fn entry_json(&self, e: &Map, name: Option<&str>, with_value: bool, rpc: Rpc) -> Json {
         let path = e.text("path").unwrap_or("");
+        let (writer, inner_path) =
+            match path.strip_prefix("agents/").and_then(|p| p.split_once('/')) {
+                Some((writer, inner)) if self.shared => (Some(writer), inner),
+                _ => (None, path),
+            };
         let mut j = json!({
             "ts": e.uint("ts").unwrap_or(0),
             "signer": e.text("signer").unwrap_or(""),
             "subspace": e.text("subspace").unwrap_or(""),
             "id": e.text("id").unwrap_or(""),
             "deleted": e.flag("deleted").unwrap_or(false),
-            "nameHidden": is_hidden_path(path),
+            "nameHidden": is_hidden_path(inner_path),
         });
+        if let Some(writer) = writer {
+            j["writer"] = json!(writer);
+        }
         let mut shown = name.map(str::to_owned);
         if let Some(v) = e.bytes("value") {
             let o = self.open(path, v, rpc);
@@ -295,13 +362,14 @@ impl Ctx {
                 j["encrypted"] = json!(o.sealed);
             }
         }
-        j["key"] = json!(shown.unwrap_or_else(|| path.to_owned()));
+        j["key"] = json!(shown.unwrap_or_else(|| inner_path.to_owned()));
         j
     }
 }
 
 fn tools() -> Json {
     let key = json!({ "type": "string", "description": "A path such as notes/topic (components separated by /)" });
+    let writer = json!({ "type": "string", "description": "In the shared subspace (SAMEROOT_SUBSPACE=shared): the key, in hex, of the agent whose keys to read; default: this agent" });
     json!([
         { "name": "memory_status",
           "description": "The node and database behind this memory: device, database, record count, root, connected peers, encryption.",
@@ -312,20 +380,21 @@ fn tools() -> Json {
                            "required": ["key", "value"] } },
         { "name": "memory_get",
           "description": "Read the current value of a key.",
-          "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
+          "inputSchema": { "type": "object", "properties": { "key": key, "writer": writer }, "required": ["key"] } },
         { "name": "memory_list",
           "description": "List keys under a prefix (whole components, e.g. notes/), or all keys if empty, in key order: at most `limit` (default 100) per call. To continue, pass the `next` of the answer as `after`. With keys_only, values are left out (cheaper: list first, then memory_get what matters).",
           "inputSchema": { "type": "object", "properties": {
             "prefix": { "type": "string" },
             "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
             "after": { "type": "string", "description": "the `next` of the previous page" },
-            "keys_only": { "type": "boolean" } } } },
+            "keys_only": { "type": "boolean" },
+            "writer": { "type": "string", "description": "In the shared subspace: an agent's key in hex, or `all` for every agent's keys; default: this agent" } } } },
         { "name": "memory_delete",
           "description": "Delete a key (a signed tombstone; the ledger keeps the record).",
           "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
         { "name": "memory_provenance",
           "description": "Who wrote the current value of a key, when, and its record id.",
-          "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
+          "inputSchema": { "type": "object", "properties": { "key": key, "writer": writer }, "required": ["key"] } },
     ])
 }
 
@@ -336,11 +405,11 @@ fn arg<'a>(args: &'a Json, k: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("`{k}` is required"))
 }
 
-fn list_at(prefix: Option<&str>, rpc: Rpc) -> Result<Vec<Map>, String> {
+fn list_at(prefix: Option<&str>, ctx: &Ctx, rpc: Rpc) -> Result<Vec<Map>, String> {
     let mut out = Vec::new();
     let mut offset = 0;
     loop {
-        let mut m = request("list");
+        let mut m = ctx.in_subspace(request("list"), false);
         if let Some(p) = prefix {
             m.insert("prefix", Value::Text(p.into()));
         }
@@ -383,9 +452,14 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                     _ => None,
                 })
                 .collect();
+            let subspace = if ctx.shared {
+                json!({ "subspace": "shared", "writer": ctx.writer_hex(None, rpc)? })
+            } else {
+                json!({ "subspace": "owner" })
+            };
             Ok(
                 json!({ "device": r.text("device").unwrap_or(""), "databases": dbs,
-                       "selected": ctx.db_prefix,
+                       "selected": ctx.db_prefix, "writes": subspace,
                        "encryption": match &ctx.key {
                            Some(k) => json!({ "values": "sealed (XChaCha20-Poly1305)",
                                               "names": if ctx.hide_names { "hidden" } else { "public" },
@@ -398,9 +472,9 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
         "memory_set" => {
             let key = arg(args, "key")?;
             let value = args.get("value").ok_or("`value` is required")?;
-            let path = ctx.stored_path(key);
+            let path = format!("{}{}", ctx.namespace(None, rpc)?, ctx.stored_path(key));
             let (bytes, sealed) = ctx.seal(&path, key, value, rpc)?;
-            let mut m = request("put");
+            let mut m = ctx.in_subspace(request("put"), true);
             m.insert("path", Value::Text(path.clone()))
                 .insert("value", Value::Bytes(bytes));
             let r = rpc(m)?;
@@ -411,14 +485,13 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                 ),
                 _ => (Json::Null, Json::Null),
             };
-            Ok(
-                json!({ "stored": true, "key": key, "encrypted": sealed, "nameHidden": is_hidden_path(&path),
-                       "id": id, "ts": ts }),
-            )
+            Ok(json!({ "stored": true, "key": key, "encrypted": sealed,
+                       "nameHidden": ctx.hider().is_some(), "id": id, "ts": ts }))
         }
         "memory_get" | "memory_provenance" => {
             let key = arg(args, "key")?;
-            match ctx.find(key, name == "memory_provenance", rpc)? {
+            let writer = args.get("writer").and_then(Json::as_str);
+            match ctx.find(key, name == "memory_provenance", writer, rpc)? {
                 Some(e) => {
                     let mut j = ctx.entry_json(&e, Some(key), name == "memory_get", rpc);
                     j["found"] = json!(true);
@@ -434,13 +507,22 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                 .map(|p| p.trim_end_matches('/'))
                 .filter(|p| !p.is_empty());
             let mut entries = Vec::new();
-            match (prefix, ctx.hider()) {
-                (None, _) => entries = list_at(None, rpc)?,
-                (Some(p), Some(_)) => {
-                    entries.extend(list_at(Some(&ctx.stored_path(p)), rpc)?);
-                    entries.extend(list_at(Some(p), rpc)?);
+            let every_writer =
+                ctx.shared && args.get("writer").and_then(Json::as_str) == Some("all");
+            if every_writer {
+                entries = list_at(Some("agents"), ctx, rpc)?;
+            } else {
+                let namespace = ctx.namespace(args.get("writer").and_then(Json::as_str), rpc)?;
+                let under = |p: &str| format!("{namespace}{p}");
+                let whole = namespace.trim_end_matches('/');
+                match (prefix, ctx.hider()) {
+                    (None, _) => entries = list_at((!whole.is_empty()).then_some(whole), ctx, rpc)?,
+                    (Some(p), Some(_)) => {
+                        entries.extend(list_at(Some(&under(&ctx.stored_path(p))), ctx, rpc)?);
+                        entries.extend(list_at(Some(&under(p)), ctx, rpc)?);
+                    }
+                    (Some(p), None) => entries = list_at(Some(&under(p)), ctx, rpc)?,
                 }
-                (Some(p), None) => entries = list_at(Some(p), rpc)?,
             }
             let limit = args
                 .get("limit")
@@ -454,7 +536,18 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
             let mut by_key: std::collections::BTreeMap<String, Json> = Default::default();
             for e in &entries {
                 let j = ctx.entry_json(e, None, !keys_only, rpc);
-                let key = j["key"].as_str().unwrap_or("").to_owned();
+                let name = j["key"].as_str().unwrap_or("");
+                if every_writer
+                    && let Some(p) = prefix
+                    && name != p
+                    && !name.starts_with(&format!("{p}/"))
+                {
+                    continue;
+                }
+                let key = match j["writer"].as_str() {
+                    Some(writer) if every_writer => format!("{writer}/{name}"),
+                    _ => name.to_owned(),
+                };
                 let newer = by_key
                     .get(&key)
                     .is_none_or(|old| j["ts"].as_u64() > old["ts"].as_u64());
@@ -480,11 +573,11 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
         }
         "memory_delete" => {
             let key = arg(args, "key")?;
-            let path = match ctx.find(key, false, rpc)? {
+            let path = match ctx.find(key, false, None, rpc)? {
                 Some(e) => e.text("path").unwrap_or(key).to_owned(),
-                None => ctx.stored_path(key),
+                None => format!("{}{}", ctx.namespace(None, rpc)?, ctx.stored_path(key)),
             };
-            let mut m = request("del");
+            let mut m = ctx.in_subspace(request("del"), true);
             m.insert("path", Value::Text(path));
             rpc(m)?;
             Ok(json!({ "deleted": true, "key": key }))
@@ -579,12 +672,22 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let shared = match std::env::var("SAMEROOT_SUBSPACE").as_deref() {
+        Ok("shared") => true,
+        Ok("owner") | Ok("") | Err(_) => false,
+        Ok(other) => {
+            eprintln!("sameroot-mcp: SAMEROOT_SUBSPACE={other}: use shared or owner");
+            std::process::exit(1);
+        }
+    };
     let ctx = Ctx {
         key,
         hide_names: std::env::var("SAMEROOT_PLAIN_NAMES").map_or(true, |v| v != "1"),
         allow_plaintext: std::env::var("SAMEROOT_ALLOW_PLAINTEXT").is_ok_and(|v| v == "1"),
         db_prefix: std::env::var("SAMEROOT_DB").unwrap_or_default(),
         db: RefCell::new(None),
+        shared,
+        own_writer: RefCell::new(None),
     };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -613,17 +716,21 @@ mod tests {
     use std::collections::BTreeMap;
 
     const DB_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+    const AGENT_HEX: &str = "abababababababababababababababababababababababababababababababab";
+    const OTHER_HEX: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 
     /// A fake node: a key-value map behind the same RPC shapes as samerootd. It keeps
     /// the raw paths and bytes, so tests see what the ledger would hold.
     struct Fake {
         store: RefCell<BTreeMap<String, Vec<u8>>>,
+        shared_writes: RefCell<u32>,
     }
 
     impl Fake {
         fn new() -> Fake {
             Fake {
                 store: RefCell::new(BTreeMap::new()),
+                shared_writes: RefCell::new(0),
             }
         }
 
@@ -642,6 +749,9 @@ mod tests {
             let mut out = sameroot_rpc::ok();
             match req.text("op").unwrap_or("") {
                 "put" => {
+                    if req.flag("shared") == Some(true) {
+                        *self.shared_writes.borrow_mut() += 1;
+                    }
                     let p = req.text("path").unwrap().to_owned();
                     self.store
                         .borrow_mut()
@@ -680,6 +790,9 @@ mod tests {
                     out.insert("device", Value::Text("dd".into()))
                         .insert("databases", Value::Array(vec![Value::Map(db)]));
                 }
+                "agent.key" => {
+                    out.insert("key", Value::Text(AGENT_HEX.into()));
+                }
                 other => return Err(format!("unknown op {other}")),
             }
             Ok(out)
@@ -693,7 +806,118 @@ mod tests {
             allow_plaintext,
             db_prefix: "0707".into(),
             db: RefCell::new(None),
+            shared: false,
+            own_writer: RefCell::new(None),
         }
+    }
+
+    fn shared_ctx(key_bytes: &[u8; 32], own_writer: Option<&str>) -> Ctx {
+        let mut c = ctx(Some(MemoryKey::from_bytes(key_bytes).unwrap()), true, false);
+        c.shared = true;
+        *c.own_writer.borrow_mut() = own_writer.map(str::to_owned);
+        c
+    }
+
+    #[test]
+    fn shared_writes_go_under_the_agents_own_name() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let c = shared_ctx(&[9; 32], None);
+        call(
+            &c,
+            &rpc,
+            "memory_set",
+            json!({ "key": "notes/a", "value": "one" }),
+        );
+        assert_eq!(*f.shared_writes.borrow(), 1);
+        let paths: Vec<String> = f.store.borrow().keys().cloned().collect();
+        assert_eq!(paths.len(), 1);
+        assert!(
+            paths[0].starts_with(&format!("agents/{AGENT_HEX}/~/")),
+            "{paths:?}"
+        );
+        let got = call(&c, &rpc, "memory_get", json!({ "key": "notes/a" }));
+        assert_eq!(got["value"], json!("one"));
+        assert_eq!(got["key"], json!("notes/a"));
+        assert_eq!(got["writer"], json!(AGENT_HEX));
+        assert_eq!(got["nameHidden"], json!(true));
+    }
+
+    #[test]
+    fn another_agents_keys_are_read_with_writer() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let other = shared_ctx(&[9; 32], Some(OTHER_HEX));
+        call(
+            &other,
+            &rpc,
+            "memory_set",
+            json!({ "key": "plan", "value": "theirs" }),
+        );
+        let c = shared_ctx(&[9; 32], None);
+        let own = call(&c, &rpc, "memory_get", json!({ "key": "plan" }));
+        assert_eq!(own["found"], json!(false));
+        let theirs = call(
+            &c,
+            &rpc,
+            "memory_get",
+            json!({ "key": "plan", "writer": OTHER_HEX }),
+        );
+        assert_eq!(theirs["value"], json!("theirs"));
+        assert_eq!(theirs["writer"], json!(OTHER_HEX));
+    }
+
+    #[test]
+    fn every_agents_keys_are_listed_with_writer_all() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let other = shared_ctx(&[9; 32], Some(OTHER_HEX));
+        call(
+            &other,
+            &rpc,
+            "memory_set",
+            json!({ "key": "notes/x", "value": 1 }),
+        );
+        let c = shared_ctx(&[9; 32], None);
+        call(
+            &c,
+            &rpc,
+            "memory_set",
+            json!({ "key": "notes/x", "value": 2 }),
+        );
+        call(
+            &c,
+            &rpc,
+            "memory_set",
+            json!({ "key": "other/y", "value": 3 }),
+        );
+        let own = call(&c, &rpc, "memory_list", json!({}));
+        assert_eq!(own["count"], json!(2));
+        let all = call(
+            &c,
+            &rpc,
+            "memory_list",
+            json!({ "writer": "all", "prefix": "notes" }),
+        );
+        assert_eq!(all["count"], json!(2));
+        let writers: Vec<&str> = all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["writer"].as_str().unwrap())
+            .collect();
+        assert!(writers.contains(&AGENT_HEX) && writers.contains(&OTHER_HEX));
+    }
+
+    #[test]
+    fn a_writer_that_is_not_a_key_is_refused() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let c = shared_ctx(&[9; 32], None);
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": { "name": "memory_get", "arguments": { "key": "a", "writer": "zz" } } });
+        let r = handle(&msg, &c, &rpc).unwrap();
+        assert_eq!(r["result"]["isError"], json!(true), "{r}");
     }
 
     fn call(c: &Ctx, rpc: Rpc, name: &str, args: Json) -> Json {
@@ -743,8 +967,8 @@ mod tests {
             out.insert("entry", Value::Map(e));
             Ok(out)
         };
-        assert!(c.find("notes/a", false, &rpc).unwrap().is_none());
-        assert!(c.find("notes/a", true, &rpc).unwrap().is_some());
+        assert!(c.find("notes/a", false, None, &rpc).unwrap().is_none());
+        assert!(c.find("notes/a", true, None, &rpc).unwrap().is_some());
     }
 
     #[test]

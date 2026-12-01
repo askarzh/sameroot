@@ -134,3 +134,53 @@ fn only_the_owner_and_its_delegates_write_in_an_owner_only_database() {
     );
     assert_ne!(put_shared(&a, "notes/shared", b"x").flag("ok"), Some(true));
 }
+
+fn agent_key(node: &Daemon, agent: &str) -> String {
+    let mut m = request("agent.key");
+    m.insert("agent", Value::Text(agent.into()));
+    node.call(m).text("key").unwrap().to_owned()
+}
+
+fn put_shared_as(node: &Daemon, agent: &str, path: &str, value: &[u8]) -> Map {
+    let mut m = request("put");
+    m.insert("path", Value::Text(path.into()))
+        .insert("value", Value::Bytes(value.to_vec()))
+        .insert("shared", Value::Bool(true))
+        .insert("agent", Value::Text(agent.into()));
+    node.try_call(m).unwrap()
+}
+
+#[test]
+fn agents_write_under_their_own_keys_in_the_shared_subspace() {
+    let owner = SecretKey::from_seed([0x73; 32]);
+    let mut a = Daemon::new();
+    a.start();
+    let genesis = database_with_rules(&owner, logic::presets::namespace_per_writer());
+    add_database(&a, &owner, &genesis);
+
+    let claude = agent_key(&a, "claude");
+    assert_eq!(
+        agent_key(&a, "claude"),
+        claude,
+        "the shared key of an agent changed"
+    );
+    let codex = agent_key(&a, "codex");
+    assert_ne!(claude, codex);
+    assert_ne!(claude, a.device().to_hex());
+
+    let own_name = format!("agents/{claude}/note");
+    assert_eq!(
+        put_shared_as(&a, "claude", &own_name, b"mine").flag("ok"),
+        Some(true)
+    );
+    let other_name = format!("agents/{codex}/note");
+    assert_ne!(
+        put_shared_as(&a, "claude", &other_name, b"not mine").flag("ok"),
+        Some(true),
+        "an agent wrote under another agent's name"
+    );
+    assert_eq!(
+        get_shared(&a, &own_name).as_deref(),
+        Some(b"mine".as_slice())
+    );
+}

@@ -152,6 +152,20 @@ fn home() -> PathBuf {
 /// Loads a 32-byte key, or creates one if the file doesn't exist. Any other read
 /// error is an error: a key is never replaced because it couldn't be read. A new key
 /// is created owner-only from the start and synced before use.
+/// An agent name is 1 to 32 characters of a-z, 0-9, `-` and `_`: it is part of a
+/// file name.
+fn check_agent_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(format!("bad agent name {name:?}: use a-z, 0-9, - and _"));
+    }
+    Ok(())
+}
+
 fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
     match std::fs::read(path) {
         Ok(bytes) => {
@@ -1086,9 +1100,24 @@ impl Node {
             .await
     }
 
-    /// Writes in the shared subspace, signed by the device key with no certificate:
-    /// a device certificate covers only the owner's subspace, so the rules of the
-    /// database see the device itself as the writer.
+    /// The key that writes in the shared subspace of `db`: the device key, or for an
+    /// agent a key of its own (`agents/<db>/<name>.shared.key`) that never rotates.
+    /// A certificate covers only the owner's subspace, so the shared subspace has
+    /// none, and the rules of the database see this key itself as the writer.
+    fn shared_key(&self, db: &Digest, agent: Option<&str>) -> Result<SecretKey, String> {
+        let Some(name) = agent else {
+            return Ok(SecretKey::from_seed(self.device.seed()));
+        };
+        check_agent_name(name)?;
+        let dir = self.home.join("agents").join(db.to_hex());
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let seed = load_or_create_key(&dir.join(format!("{name}.shared.key")))
+            .map_err(|e| e.to_string())?;
+        Ok(SecretKey::from_seed(seed))
+    }
+
+    /// Writes in the shared subspace, signed by [`Node::shared_key`] with no
+    /// certificate.
     async fn write_shared(
         &self,
         db: Digest,
@@ -1097,19 +1126,12 @@ impl Node {
         value: Option<&[u8]>,
         agent: Option<&str>,
     ) -> Result<SignedEntry, String> {
-        if agent.is_some() {
-            return Err(
-                "an agent cannot write in the shared subspace: its key needs its \
-                        certificate, which covers only the owner's subspace"
-                    .into(),
-            );
-        }
-        let device_writer = Writer {
-            key: SecretKey::from_seed(self.device.seed()),
+        let shared_writer = Writer {
+            key: self.shared_key(&db, agent)?,
             subspace: Subspace::Shared,
             chain: Vec::new(),
         };
-        self.write_signed_by(device_writer, db, path, op, value, None, None)
+        self.write_signed_by(shared_writer, db, path, op, value, None, None)
             .await
     }
 
@@ -1140,14 +1162,7 @@ impl Node {
                 chain: device_cert.into_iter().collect(),
             });
         };
-        if name.is_empty()
-            || name.len() > 32
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        {
-            return Err(format!("bad agent name {name:?}: use a-z, 0-9, - and _"));
-        }
+        check_agent_name(name)?;
         let _identity_guard = self.agent_identity.lock().expect("agent identity");
         let dir = self.home.join("agents").join(db.to_hex());
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1994,6 +2009,11 @@ impl Node {
                 out.insert("forThisNode", Value::Bool(mine))
                     .insert("db", Value::Text(cert.cert.db.to_hex()));
                 self.resync(&cert.cert.db);
+            }
+            "agent.key" => {
+                let db = self.resolve_db(&req)?;
+                let key = self.shared_key(&db, req.text("agent"))?;
+                out.insert("key", Value::Text(key.public().to_hex()));
             }
             "peers" => {
                 let db = self.resolve_db(&req)?;

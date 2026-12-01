@@ -140,8 +140,9 @@ sameroot owner create-db team --access namespace-per-writer --resolution collect
 To write in the shared subspace, use `--shared`: `sameroot put --shared <path> <value>`,
 `del --shared`, `list --shared`. A shared write is signed by the device key with no
 certificate, so the rules see the device itself as the writer: `--writers` lists device
-keys (the `device` line of `sameroot status`). An agent cannot write there yet, and the
-MCP memory writes only in the owner's subspace.
+keys (the `device` line of `sameroot status`). An agent writes there with a key of its
+own: `put --shared` with an agent name through the node, or the MCP memory with
+`SAMEROOT_SUBSPACE=shared` (see [mcp.md](mcp.md#the-shared-subspace)).
 
 A change of the rules means a new database.
 
