@@ -146,7 +146,10 @@ revoked without the others.
   for a million records.
 - **The rules:** `access` and `validity` programs in Sameroot Logic 1 (strict,
   bounded, an error denies), and a resolution rule (`lww`, `earliest`,
-  `collection`). Deletion and negation are records.
+  `collection`). Deletion and negation are records. The creator chooses them with
+  `owner create-db --access … --resolution …`: each key in its own subspace, the owner
+  only, a list of writers, or many writers in the shared subspace, each under its own
+  name ([operations](docs/operations.md#the-rules-of-a-database)).
 - **Signed records:** Ed25519, canonical CBOR, BLAKE3. Delegation certificates
   connect the owner, devices and agents.
 - **Authority and succession** ([design 0004](docs/design/0004-authority-and-succession.md)):
@@ -159,11 +162,17 @@ revoked without the others.
     and collection down to a stub.
 - **Replication** over iroh:
   - fresh records are pushed at once;
-  - an offline node catches up by comparing trees;
+  - an offline node catches up by comparing trees, and `sameroot offline on|off` takes a
+    running node apart and back;
   - values stream by hash, verified as they arrive, and small ones ride inline.
+- **Discovery** ([design 0005](docs/design/0005-discovery.md)): nodes tell each other
+  the other holders of a database, so the mesh has no centre; holders in one local
+  network find each other with mDNS, and a blind opening keeps the database id from a
+  node that does not hold it.
 - **Shared memory for agents** ([docs/mcp.md](docs/mcp.md)): an MCP server for
   Claude Code, Codex, Antigravity or any MCP client, with values encrypted and key
-  names hidden.
+  names hidden. With `SAMEROOT_SUBSPACE=shared`, each agent writes under its own name
+  in the shared subspace, and the rules of the database apply to each agent.
 - **Operations:** systemd user services, a LaunchAgent on macOS, and a relay of our
   own for networks that allow only TCP 443.
 
@@ -172,6 +181,9 @@ Not yet:
 - signed snapshots, light-client proof APIs;
 - key rotation at succession, and carrying subspaces other than the owner's;
 - proof of work in the node's own writes;
+- public discovery of the holders of a database (design 0005, step 3);
+- a void of a key that has no certificate from the command line: an agent's key in the
+  shared subspace cannot be revoked with `sameroot void` yet;
 - a frozen specification.
 
 [Measurements](docs/bench/2026-11-11.md) show where the time goes.
