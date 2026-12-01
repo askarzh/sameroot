@@ -151,19 +151,39 @@ const GENESIS_FIELDS: &[&str] = &[
     "nextOwner",
 ];
 
-fn rule_name(r: Rule) -> &'static str {
-    match r {
-        Rule::Lww => "lww",
-        Rule::Earliest => "earliest",
-        Rule::Collection => "collection",
+impl Rule {
+    /// The name in the genesis: `lww`, `earliest` or `collection`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Rule::Lww => "lww",
+            Rule::Earliest => "earliest",
+            Rule::Collection => "collection",
+        }
+    }
+
+    /// The rule with this name.
+    pub fn from_name(name: &str) -> Option<Rule> {
+        [Rule::Lww, Rule::Earliest, Rule::Collection]
+            .into_iter()
+            .find(|r| r.name() == name)
     }
 }
 
-fn negate_name(n: NegateRight) -> &'static str {
-    match n {
-        NegateRight::Author => "author",
-        NegateRight::Owner => "owner",
-        NegateRight::Both => "both",
+impl NegateRight {
+    /// The name in the genesis: `author`, `owner` or `both`.
+    pub fn name(self) -> &'static str {
+        match self {
+            NegateRight::Author => "author",
+            NegateRight::Owner => "owner",
+            NegateRight::Both => "both",
+        }
+    }
+
+    /// The negation right with this name.
+    pub fn from_name(name: &str) -> Option<NegateRight> {
+        [NegateRight::Author, NegateRight::Owner, NegateRight::Both]
+            .into_iter()
+            .find(|n| n.name() == name)
     }
 }
 
@@ -194,13 +214,13 @@ impl Genesis {
         let mut params = Map::new();
         params.insert(
             "negate",
-            Value::Text(negate_name(self.contract.resolution.negate).into()),
+            Value::Text(self.contract.resolution.negate.name().into()),
         );
         let mut resolution = Map::new();
         resolution
             .insert(
                 "rule",
-                Value::Text(rule_name(self.contract.resolution.rule).into()),
+                Value::Text(self.contract.resolution.rule.name().into()),
             )
             .insert("params", Value::Map(params));
         let mut contract = Map::new();
@@ -253,27 +273,13 @@ impl Genesis {
                 .map_err(|e| FormatError::Invalid(format!("contract program: {e}")))?;
         }
         let r = Fields::new("resolution", c.value("resolution")?, &["rule", "params"])?;
-        let rule = match r.text("rule")? {
-            "lww" => Rule::Lww,
-            "earliest" => Rule::Earliest,
-            "collection" => Rule::Collection,
-            other => {
-                return Err(FormatError::Invalid(format!(
-                    "unknown resolution rule {other}"
-                )));
-            }
-        };
+        let rule_text = r.text("rule")?;
+        let rule = Rule::from_name(rule_text)
+            .ok_or_else(|| FormatError::Invalid(format!("unknown resolution rule {rule_text}")))?;
         let params = Fields::new("params", r.value("params")?, &["negate"])?;
-        let negate = match params.text("negate")? {
-            "author" => NegateRight::Author,
-            "owner" => NegateRight::Owner,
-            "both" => NegateRight::Both,
-            other => {
-                return Err(FormatError::Invalid(format!(
-                    "unknown negation right {other}"
-                )));
-            }
-        };
+        let negate_text = params.text("negate")?;
+        let negate = NegateRight::from_name(negate_text)
+            .ok_or_else(|| FormatError::Invalid(format!("unknown negation right {negate_text}")))?;
         let limits = Fields::new(
             "limits",
             f.value("limits")?,
