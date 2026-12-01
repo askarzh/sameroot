@@ -96,6 +96,14 @@ dials each node that it finds with a blind opening: a node that does not hold th
 database never learns its id. Many container, virtual-machine and office networks do
 not pass multicast; there `local` finds nothing.
 
+### Working offline
+
+`sameroot offline on` closes every peer connection of a running node, refuses new ones
+and stops dialling. The node keeps working: local writes and reads go on, and agents
+keep their memory. `sameroot offline off` reconnects; the node and its peers compare
+trees and converge to one state, with each write that either side made meanwhile.
+`status` shows an `offline` line while it is on. A restart of the node turns it off.
+
 ## More devices
 
 On the owner's machine, delegate the other device for a database, then install the
