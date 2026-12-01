@@ -41,6 +41,30 @@ Keys are paths (`notes/topic`, `tasks/42`). Values are JSON, sealed before stora
 After a succession (`sameroot owner succeed`), `SAMEROOT_DB` may keep naming the old
 database: the node sends its requests to the successor it follows.
 
+## The shared subspace
+
+By default the memory writes in the owner's subspace: every agent of the owner writes
+one memory, and each agent signs with its own certified key. A database whose rules let
+many writers write the shared subspace (`public-shared`, `shared-writers`,
+`namespace-per-writer`; see [operations.md](operations.md#the-rules-of-a-database)) is
+used with `SAMEROOT_SUBSPACE=shared`:
+
+- Each agent writes under `agents/<its key>/`, and the rule `namespace-per-writer` lets
+  it write nowhere else. Every node enforces that.
+- The key is the agent's own key in the shared subspace
+  (`agents/<db>/<name>.shared.key` in the node's home). It has no certificate, because
+  a certificate covers only the owner's subspace, and it does not rotate.
+  `memory_status` shows it under `writes`.
+- `memory_get` and `memory_provenance` take `writer` (a key in hex) to read another
+  agent's key; `memory_list` takes `writer`, or `writer: "all"` for every agent's keys,
+  each with its `writer`.
+- Names stay hidden and values sealed, inside the agent's prefix.
+
+```bash
+claude mcp add --scope user team -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
+  -e SAMEROOT_SUBSPACE=shared -- $PWD/target/release/sameroot-mcp
+```
+
 ## Encryption
 
 Application-level, as the vision puts it: the platform serves anything to anyone;
