@@ -77,6 +77,8 @@ const MAX_LOGGED_DIAL_ERRORS: usize = 4096;
 const NOT_A_HOLDER: &str = "the peer does not hold the database";
 /// Most endpoints from mDNS that a node keeps; announcements beyond it are ignored.
 const MAX_LOCAL_PEERS: usize = 64;
+/// The error of a dial while the node is offline.
+const OFFLINE: &str = "offline (`sameroot offline off` to reconnect)";
 /// The mDNS service name: only Sameroot nodes see each other (design 0005 §6).
 const MDNS_SERVICE_NAME: &str = "sameroot";
 /// Period of offering each session the other peers of its database.
@@ -336,6 +338,10 @@ struct Node {
     device: SecretKey,
     endpoint: Endpoint,
     sessions: Mutex<Vec<(Digest, EndpointId, Session)>>,
+    /// Ledger connections in both directions, so that `offline` can close them.
+    connections: Mutex<Vec<Connection>>,
+    /// Set by `sameroot offline on`: no connections in or out, writes stay local.
+    offline: std::sync::atomic::AtomicBool,
     /// Which kinds of discovery run (design 0005).
     discovery: DiscoverySettings,
     /// The holders of each database that discovery found (design 0005 §5).
@@ -378,6 +384,39 @@ struct Node {
 impl Node {
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().expect("store mutex")
+    }
+
+    fn is_offline(&self) -> bool {
+        self.offline.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Keeps a ledger connection, so that `offline` can close it.
+    fn track_connection(&self, conn: &Connection) {
+        let mut connections = self.connections.lock().expect("connections");
+        connections.retain(|c| c.close_reason().is_none());
+        connections.push(conn.clone());
+    }
+
+    /// Goes offline (closes every ledger connection; no dials and no accepts until
+    /// it goes online again) or online. Writes stay local while offline and reach the
+    /// peers after it.
+    fn set_offline(&self, offline: bool) {
+        self.offline
+            .store(offline, std::sync::atomic::Ordering::SeqCst);
+        if offline {
+            let connections: Vec<Connection> = self
+                .connections
+                .lock()
+                .expect("connections")
+                .drain(..)
+                .collect();
+            for conn in connections {
+                conn.close(0u32.into(), b"offline");
+            }
+            log("offline: connections closed, no dials");
+        } else {
+            log("online again");
+        }
     }
 
     fn is_retired(&self, db: &Digest) -> bool {
@@ -720,6 +759,9 @@ impl Node {
     }
 
     async fn dial(self: &Arc<Self>, db: Digest, invite: &Invite) -> Result<(), String> {
+        if self.is_offline() {
+            return Err(OFFLINE.into());
+        }
         let id: EndpointId = invite
             .endpoint
             .parse()
@@ -741,6 +783,7 @@ impl Node {
             .connect(addr, ALPN)
             .await
             .map_err(|e| format!("connect: {e}"))?;
+        self.track_connection(&conn);
         let (mut send, recv) = conn
             .open_bi()
             .await
@@ -760,6 +803,9 @@ impl Node {
     /// Dials a peer that discovery found, with the blind opening (design 0005 §4): the
     /// database id is said only after the peer proved that it holds the database.
     async fn dial_blind(self: &Arc<Self>, db: Digest, addr: EndpointAddr) -> Result<(), String> {
+        if self.is_offline() {
+            return Err(OFFLINE.into());
+        }
         let id = addr.id;
         if self.connected(&db, &id) {
             return Ok(());
@@ -769,6 +815,7 @@ impl Node {
             .connect(addr, ALPN)
             .await
             .map_err(|e| format!("connect: {e}"))?;
+        self.track_connection(&conn);
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -889,6 +936,11 @@ impl Node {
 
     /// Serves a ledger connection: one session per stream, until it closes.
     async fn serve_connection(self: Arc<Self>, conn: Connection) {
+        if self.is_offline() {
+            conn.close(0u32.into(), b"offline");
+            return;
+        }
+        self.track_connection(&conn);
         let peer = conn.remote_id();
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
@@ -1839,6 +1891,7 @@ impl Node {
         match op.as_str() {
             "status" => {
                 let addr = self.endpoint.addr();
+                out.insert("offline", Value::Bool(self.is_offline()));
                 out.insert("device", Value::Text(self.device.public().to_hex()))
                     .insert("endpoint", Value::Text(self.endpoint.id().to_string()))
                     .insert(
@@ -1994,6 +2047,12 @@ impl Node {
                 out.insert("forThisNode", Value::Bool(mine))
                     .insert("db", Value::Text(cert.cert.db.to_hex()));
                 self.resync(&cert.cert.db);
+            }
+            "offline" => {
+                if let Some(on) = req.flag("on") {
+                    self.set_offline(on);
+                }
+                out.insert("offline", Value::Bool(self.is_offline()));
             }
             "peers" => {
                 let db = self.resolve_db(&req)?;
@@ -2677,6 +2736,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         device,
         endpoint,
         sessions: Mutex::new(Vec::new()),
+        connections: Mutex::new(Vec::new()),
+        offline: std::sync::atomic::AtomicBool::new(false),
         discovery,
         known: Mutex::new(KnownPeers::load(home.join("known"))),
         local_peers: Mutex::new(HashMap::new()),

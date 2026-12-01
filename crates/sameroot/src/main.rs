@@ -34,6 +34,9 @@ node:
   join <invite>                   replicate a database through a peer
   peers                           the known holders of the database, and how each
                                   was found
+  offline [on|off]                close every peer connection and stop dialling (on),
+                                  or reconnect (off); writes stay local meanwhile.
+                                  A restart of the node turns it off
   cert add <hex>                  install a delegation certificate
   late [--resubmit]               this node's writes that reached a succeeded database
                                   after its cut; --resubmit writes them anew in the
@@ -282,6 +285,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     relays.join(", ")
                 }
             );
+            if r.flag("offline") == Some(true) {
+                println!("offline   no peer connections (`sameroot offline off` to reconnect)");
+            }
             for d in r.list("databases").unwrap_or(&[]) {
                 let Value::Map(d) = d else { continue };
                 let peers = d.list("peers").map_or(0, <[Value]>::len);
@@ -407,6 +413,28 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     _ => break,
                 }
             }
+        }
+        ["offline", rest @ ..] => {
+            let mut m = request("offline");
+            match rest {
+                [] => {}
+                ["on"] => {
+                    m.insert("on", Value::Bool(true));
+                }
+                ["off"] => {
+                    m.insert("on", Value::Bool(false));
+                }
+                _ => return Err("usage: sameroot offline [on|off]".into()),
+            }
+            let r = rpc(m)?;
+            println!(
+                "{}",
+                if r.flag("offline") == Some(true) {
+                    "offline: no peer connections; writes stay on this node"
+                } else {
+                    "online"
+                }
+            );
         }
         ["peers"] => {
             let r = rpc(with_db(request("peers")))?;
