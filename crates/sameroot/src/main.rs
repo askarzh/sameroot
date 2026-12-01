@@ -13,8 +13,8 @@ use sameroot_core::hash::{hex, unhex};
 use sameroot_core::ledger::{Kind, Trie};
 use sameroot_core::succession::{self, Carried, Cut};
 use sameroot_core::{
-    Area, Cert, Digest, Genesis, Keep, Op, Path, PublicKey, SecretKey, SignedCert, SignedGenesis,
-    Subspace, Void, now_ms,
+    Area, Cert, Digest, Genesis, Keep, NegateRight, Op, Path, PublicKey, Resolution, Rule,
+    SecretKey, SignedCert, SignedGenesis, Subspace, Void, now_ms,
 };
 use sameroot_rpc::{Fields, request};
 
@@ -22,12 +22,14 @@ const USAGE: &str = "usage: sameroot <command>
 
 node:
   status                          node, databases, peers, state hashes
-  put <path> <value>              write (signed by this node's device key)
+  put <path> <value> [--shared]   write (signed by this node's device key);
+                                  --shared: in the shared subspace
   get <path> [--subspace <hex>]   read the current value
-  del <path>                      delete (a signed tombstone)
+  del <path> [--shared]           delete (a signed tombstone)
   negate <entry-id>               negate one entry (it stays in the ledger, loses its effect)
-  list [prefix] [--all]           list current values in this node's subspace
-                                  (--all: every subspace, strangers' included)
+  list [prefix] [--all|--shared]  list current values in this node's subspace
+                                  (--all: every subspace, strangers' included;
+                                  --shared: the shared subspace)
   invite                          print an invite to the database
   join <invite>                   replicate a database through a peer
   peers                           the known holders of the database, and how each
@@ -50,9 +52,21 @@ options: --db <id-prefix>  (needed when the node holds several databases)
 
 owner (the owner key stays out of the node):
   owner init                      create the owner key
-  owner create-db <name> [--max-value BYTES]
+  owner create-db <name> [--max-value BYTES] [--access RULE] [--writers HEX,HEX]
+                  [--put-only] [--resolution lww|earliest|collection]
+                  [--negate author|owner|both]
                                   create a database and delegate this node's device
-                                  (largest value: 1 MiB unless set)
+                                  (largest value: 1 MiB unless set). RULE, the rule
+                                  that every node enforces on each write:
+                                    own-subspace (default): each key writes its own
+                                    owner-only: the owner and its delegates
+                                    writers: the keys of --writers and their delegates
+                                    public-shared: anyone, in the shared subspace
+                                    shared-writers: the keys of --writers, in the
+                                      shared subspace
+                                    namespace-per-writer: anyone, in the shared
+                                      subspace under agents/<own key hex>/
+                                  --put-only refuses deletions and negations.
   owner delegate <db> <device> [--days N] [--name X]
                                   print a certificate for another device
   owner succeed [--days N] [--yes]
@@ -235,6 +249,13 @@ fn run(args: Vec<String>) -> Result<(), String> {
         args.remove(i);
         Some(v)
     };
+    let shared = match args.iter().position(|a| a == "--shared") {
+        Some(i) => {
+            args.remove(i);
+            true
+        }
+        None => false,
+    };
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["status"] => {
@@ -294,6 +315,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         .collect();
                     println!("          known: {}", by_source.join(", "));
                 }
+                if let Some(rules) = d.text("rules") {
+                    println!("          rules: {rules}");
+                }
                 if d.uint("retired").is_some() {
                     println!("          retired: only its stub is kept");
                 } else if let Some(next) = d.text("successor") {
@@ -317,6 +341,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let mut m = with_db(request("put"));
             m.insert("path", Value::Text((*path).into()))
                 .insert("value", Value::Bytes(value.as_bytes().to_vec()));
+            if shared {
+                m.insert("shared", Value::Bool(true));
+            }
             let r = rpc(m)?;
             if let Some(Value::Map(e)) = r.get("entry") {
                 println!(
@@ -348,6 +375,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         ["del", path] => {
             let mut m = with_db(request("del"));
             m.insert("path", Value::Text((*path).into()));
+            if shared {
+                m.insert("shared", Value::Bool(true));
+            }
             rpc(m)?;
             println!("deleted");
         }
@@ -355,6 +385,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let mut m = with_db(request("list"));
             if rest.contains(&"--all") {
                 m.insert("all", Value::Bool(true));
+            } else if shared {
+                m.insert("subspace", Value::Text("shared".into()));
             }
             if let Some(prefix) = rest.iter().find(|a| **a != "--all") {
                 m.insert("prefix", Value::Text((*prefix).into()));
@@ -776,6 +808,24 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 .map(|d| d.parse::<u64>())
                 .transpose()
                 .map_err(|_| "--max-value must be a number of bytes")?;
+            let access_name = flag(&mut args, "--access").unwrap_or("own-subspace".into());
+            let writers = flag(&mut args, "--writers")
+                .map(|list| parse_writers(&list))
+                .transpose()?
+                .unwrap_or_default();
+            let put_only = args.iter().any(|a| a == "--put-only");
+            let access = access_program(&access_name, &writers, put_only)?;
+            let rule = match flag(&mut args, "--resolution") {
+                Some(name) => Rule::from_name(&name)
+                    .ok_or("--resolution must be lww, earliest or collection")?,
+                None => Rule::Lww,
+            };
+            let negate = match flag(&mut args, "--negate") {
+                Some(name) => {
+                    NegateRight::from_name(&name).ok_or("--negate must be author, owner or both")?
+                }
+                None => NegateRight::Author,
+            };
             let owner = owner_key()?;
             let status = rpc(request("status"))?;
             let device = PublicKey::from_hex(
@@ -784,12 +834,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     .ok_or("node did not report its device key")?,
             )
             .ok_or("bad device key")?;
-            let mut genesis = Genesis::new(
-                &name,
-                owner.public(),
-                sameroot_core::logic::presets::own_subspace(),
-                now_ms(),
-            );
+            let mut genesis = Genesis::new(&name, owner.public(), access, now_ms());
+            genesis.contract.resolution = Resolution { rule, negate };
             if let Some(m) = max_value {
                 genesis.limits.max_value = m;
             }
@@ -801,9 +847,13 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 .insert("cert", Value::Bytes(cert.encode()));
             rpc(m)?;
             println!(
-                "database {}\nowner {}\nthis node ({}) writes in the owner's subspace",
+                "database {}\nowner {}\nrules {} · {} · negate {}\nthis node ({}) is delegated: \
+                 it writes in the owner's subspace where the rules allow it",
                 db.to_hex(),
                 owner.public().to_hex(),
+                sameroot_core::logic::presets::describe(&genesis.genesis.contract.access),
+                rule.name(),
+                negate.name(),
                 &device.to_hex()[..8]
             );
         }
@@ -844,9 +894,81 @@ fn main() -> ExitCode {
     }
 }
 
+/// The keys of `--writers`: a comma list of public keys in hex.
+fn parse_writers(list: &str) -> Result<Vec<PublicKey>, String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| PublicKey::from_hex(k).ok_or_else(|| format!("--writers: bad key {k}")))
+        .collect()
+}
+
+/// The `access` program of `--access`, with `--writers` for the two allowlists and
+/// `--put-only` to refuse deletions and negations.
+fn access_program(name: &str, writers: &[PublicKey], put_only: bool) -> Result<Value, String> {
+    use sameroot_core::logic::presets;
+    let needs_writers = matches!(name, "writers" | "shared-writers");
+    if needs_writers && writers.is_empty() {
+        return Err(format!("--access {name} needs --writers HEX,HEX"));
+    }
+    if !needs_writers && !writers.is_empty() {
+        return Err(format!("--writers has no effect with --access {name}"));
+    }
+    let program = match name {
+        "own-subspace" => presets::own_subspace(),
+        "owner-only" => presets::owner_only(),
+        "writers" => presets::allowlist(writers),
+        "public-shared" => presets::public_shared(),
+        "shared-writers" => presets::shared_allowlist(writers),
+        "namespace-per-writer" => presets::namespace_per_writer(),
+        other => {
+            return Err(format!(
+                "unknown --access {other}: use own-subspace, owner-only, writers, \
+                 public-shared, shared-writers or namespace-per-writer"
+            ));
+        }
+    };
+    Ok(if put_only {
+        presets::put_only(program)
+    } else {
+        program
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sameroot_core::logic::presets::describe;
+
+    #[test]
+    fn each_access_name_gives_its_rule() {
+        let writers = [PublicKey([3; 32])];
+        for name in [
+            "own-subspace",
+            "owner-only",
+            "public-shared",
+            "namespace-per-writer",
+        ] {
+            assert_eq!(describe(&access_program(name, &[], false).unwrap()), name);
+        }
+        assert_eq!(
+            describe(&access_program("writers", &writers, false).unwrap()),
+            "writers (1)"
+        );
+        assert_eq!(
+            describe(&access_program("shared-writers", &writers, true).unwrap()),
+            "shared-writers (1) · put-only"
+        );
+    }
+
+    #[test]
+    fn a_wrong_access_choice_is_refused() {
+        assert!(access_program("writers", &[], false).is_err());
+        assert!(access_program("owner-only", &[PublicKey([3; 32])], false).is_err());
+        assert!(access_program("anyone", &[], false).is_err());
+        assert!(parse_writers("zz").is_err());
+        assert_eq!(parse_writers(&"ab".repeat(32)).unwrap().len(), 1);
+    }
 
     #[test]
     fn short_never_panics() {

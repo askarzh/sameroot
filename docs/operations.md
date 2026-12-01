@@ -113,6 +113,38 @@ own subspace.
 
 `sameroot certs` lists the certificates of a database and how long they have left.
 
+## The rules of a database
+
+The rules are fixed in the genesis when the owner creates a database, and every node
+enforces them on every write (design 0003 §5). `sameroot status` shows them in a
+`rules:` line under each database.
+
+```bash
+sameroot owner create-db team --access namespace-per-writer --resolution collection
+```
+
+| `--access` | Who may write what |
+|---|---|
+| `own-subspace` (default) | Each key writes its own subspace; a delegated device writes the owner's |
+| `owner-only` | Only the owner and the devices it delegated |
+| `writers --writers HEX,HEX` | The listed keys and their delegates |
+| `public-shared` | Anyone, in the shared subspace |
+| `shared-writers --writers HEX,HEX` | The listed keys, in the shared subspace |
+| `namespace-per-writer` | Anyone, in the shared subspace, only under `agents/<own key hex>/` |
+
+- `--put-only` refuses deletions and negations.
+- `--resolution`: `lww` (the newest write of a key wins, the default), `earliest` (the
+  first one wins), or `collection` (every put of a key stays).
+- `--negate`: who may negate an entry: `author` (default), `owner` or `both`.
+
+To write in the shared subspace, use `--shared`: `sameroot put --shared <path> <value>`,
+`del --shared`, `list --shared`. A shared write is signed by the device key with no
+certificate, so the rules see the device itself as the writer: `--writers` lists device
+keys (the `device` line of `sameroot status`). An agent cannot write there yet, and the
+MCP memory writes only in the owner's subspace.
+
+A change of the rules means a new database.
+
 ## Agents with their own keys
 
 With `SAMEROOT_AGENT=<name>` in the MCP server's environment (`claude`, `codex`,

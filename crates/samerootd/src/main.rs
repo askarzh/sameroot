@@ -1086,6 +1086,33 @@ impl Node {
             .await
     }
 
+    /// Writes in the shared subspace, signed by the device key with no certificate:
+    /// a device certificate covers only the owner's subspace, so the rules of the
+    /// database see the device itself as the writer.
+    async fn write_shared(
+        &self,
+        db: Digest,
+        path: Path,
+        op: Op,
+        value: Option<&[u8]>,
+        agent: Option<&str>,
+    ) -> Result<SignedEntry, String> {
+        if agent.is_some() {
+            return Err(
+                "an agent cannot write in the shared subspace: its key needs its \
+                        certificate, which covers only the owner's subspace"
+                    .into(),
+            );
+        }
+        let device_writer = Writer {
+            key: SecretKey::from_seed(self.device.seed()),
+            subspace: Subspace::Shared,
+            chain: Vec::new(),
+        };
+        self.write_signed_by(device_writer, db, path, op, value, None, None)
+            .await
+    }
+
     /// Who signs a write: the device, or one of its agents with a key and a
     /// certificate of its own (design 0004 §3: one key per agent, so one agent can
     /// be revoked alone). The agent's certificate is issued by the device, within the
@@ -1219,6 +1246,22 @@ impl Node {
         agent: Option<&str>,
         at: Option<u64>,
     ) -> Result<SignedEntry, String> {
+        let w = self.writer(&db, agent)?;
+        self.write_signed_by(w, db, path, op, value, target, at)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_signed_by(
+        &self,
+        w: Writer,
+        db: Digest,
+        path: Path,
+        op: Op,
+        value: Option<&[u8]>,
+        target: Option<Digest>,
+        at: Option<u64>,
+    ) -> Result<SignedEntry, String> {
         if let Some(next) = self.pinned.lock().expect("pinned").get(&db) {
             return Err(format!(
                 "database {} was succeeded by {}: it takes no more writes",
@@ -1226,7 +1269,6 @@ impl Node {
                 &next.to_hex()[..12]
             ));
         }
-        let w = self.writer(&db, agent)?;
         let (subspace, cert) = (w.subspace, w.chain.first().cloned());
         let genesis = self
             .store()
@@ -1892,6 +1934,15 @@ impl Node {
                     m.insert("id", Value::Text(db.to_hex()))
                         .insert("name", Value::Text(g.genesis.name.clone()))
                         .insert("owner", Value::Text(g.genesis.owner.to_hex()))
+                        .insert(
+                            "rules",
+                            Value::Text(format!(
+                                "{} · {} · negate {}",
+                                sameroot_core::logic::presets::describe(&g.genesis.contract.access),
+                                g.genesis.contract.resolution.rule.name(),
+                                g.genesis.contract.resolution.negate.name()
+                            )),
+                        )
                         .insert("records", Value::Uint(count as u64))
                         .insert("state", Value::Text(state.to_hex()))
                         .insert("ledgerRoot", Value::Text(ledger_root.to_hex()))
@@ -2015,17 +2066,16 @@ impl Node {
                 let db = self.resolve_db(&req)?;
                 let path =
                     Path::parse(req.text("path").ok_or("path missing")?).ok_or("bad path")?;
-                let entry = if op == "put" {
-                    self.write(
-                        db,
-                        path,
-                        Op::Put,
-                        Some(req.bytes("value").ok_or("value missing")?),
-                        req.text("agent"),
-                    )
-                    .await?
+                let (write_op, value) = if op == "put" {
+                    (Op::Put, Some(req.bytes("value").ok_or("value missing")?))
                 } else {
-                    self.write(db, path, Op::Delete, None, req.text("agent"))
+                    (Op::Delete, None)
+                };
+                let entry = if req.flag("shared") == Some(true) {
+                    self.write_shared(db, path, write_op, value, req.text("agent"))
+                        .await?
+                } else {
+                    self.write(db, path, write_op, value, req.text("agent"))
                         .await?
                 };
                 out.insert("entry", Self::entry_map(&entry, None));

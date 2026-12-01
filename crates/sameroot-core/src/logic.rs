@@ -417,6 +417,59 @@ pub mod presets {
         )
     }
 
+    /// The name of an `access` program: a preset name, `writers (N)` or
+    /// `shared-writers (N)` for an allowlist of N keys, with ` · put-only` when it is
+    /// restricted to puts, and `custom` for any other program.
+    pub fn describe(access: &Value) -> String {
+        if let Some(inner) = put_only_inner(access) {
+            return format!("{} · put-only", describe(inner));
+        }
+        let named = [
+            ("own-subspace", own_subspace()),
+            ("owner-only", owner_only()),
+            ("public-shared", public_shared()),
+            ("namespace-per-writer", namespace_per_writer()),
+        ];
+        if let Some((name, _)) = named.iter().find(|(_, program)| program == access) {
+            return (*name).to_owned();
+        }
+        if let Some(count) = allowlist_size(access) {
+            return format!("writers ({count})");
+        }
+        if let Value::Map(m) = access
+            && let Some(Value::Array(args)) = m.get("and")
+            && let [first, second] = args.as_slice()
+            && *first == public_shared()
+            && let Some(count) = allowlist_size(second)
+        {
+            return format!("shared-writers ({count})");
+        }
+        "custom".to_owned()
+    }
+
+    fn put_only_inner(access: &Value) -> Option<&Value> {
+        let Value::Map(m) = access else { return None };
+        let Some(Value::Array(args)) = m.get("and") else {
+            return None;
+        };
+        let [inner, check] = args.as_slice() else {
+            return None;
+        };
+        let only_puts = op("==", vec![var("op"), Value::Text("put".into())]);
+        (*check == only_puts).then_some(inner)
+    }
+
+    fn allowlist_size(access: &Value) -> Option<usize> {
+        let Value::Map(m) = access else { return None };
+        let Some(Value::Array(args)) = m.get("in") else {
+            return None;
+        };
+        match args.as_slice() {
+            [root, Value::Array(writers)] if *root == var("chainRoot") => Some(writers.len()),
+            _ => None,
+        }
+    }
+
     /// `namespace-per-writer`: in the shared subspace, a key writes under
     /// `agents/<its hex>/`.
     pub fn namespace_per_writer() -> Value {
@@ -448,6 +501,22 @@ mod tests {
     use super::presets::*;
     use super::*;
     use crate::identity::PublicKey;
+
+    #[test]
+    fn each_preset_has_a_name() {
+        let writers = [PublicKey([1; 32]), PublicKey([2; 32])];
+        assert_eq!(describe(&own_subspace()), "own-subspace");
+        assert_eq!(describe(&owner_only()), "owner-only");
+        assert_eq!(describe(&public_shared()), "public-shared");
+        assert_eq!(describe(&namespace_per_writer()), "namespace-per-writer");
+        assert_eq!(describe(&allowlist(&writers)), "writers (2)");
+        assert_eq!(describe(&shared_allowlist(&writers)), "shared-writers (2)");
+        assert_eq!(
+            describe(&put_only(namespace_per_writer())),
+            "namespace-per-writer · put-only"
+        );
+        assert_eq!(describe(&always()), "custom");
+    }
 
     fn parse(json: &str) -> Value {
         fn conv(j: &serde_json::Value) -> Value {
