@@ -66,6 +66,7 @@ fn accepting(contact: &str) -> Exchange {
     Exchange {
         accepts_peers: true,
         contact: Some(Value::Text(contact.into())),
+        announces_publicly: false,
     }
 }
 
@@ -143,6 +144,27 @@ async fn peer_contact_is_seen_after_hello() {
             && side_b.session.peer_contact() == Some(Value::Text("a".into()))
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_peer_that_says_pub_counts_as_announcing_publicly() {
+    let w = world();
+    let (a, b) = (replica(&w), replica(&w));
+    let announcing = Exchange {
+        announces_publicly: true,
+        ..accepting("a")
+    };
+    let (side_a, side_b) = connect_pair(&a, &b, w.genesis.id(), announcing, accepting("b")).await;
+    wait_until("the contact of A at B", 5, || {
+        side_b.session.peer_contact() == Some(Value::Text("a".into()))
+    })
+    .await;
+    assert!(side_b.session.peer_announces_publicly());
+    wait_until("the contact of B at A", 5, || {
+        side_a.session.peer_contact() == Some(Value::Text("b".into()))
+    })
+    .await;
+    assert!(!side_a.session.peer_announces_publicly());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

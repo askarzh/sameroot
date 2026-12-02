@@ -254,21 +254,39 @@ the id can find, read or write the item:
 window = unix time / 600 s                                                    (call)
 key    = Ed25519 key from BLAKE3-derive-key("sameroot 1 discovery key",  db ‖ window)
 seal   = BLAKE3-derive-key("sameroot 1 discovery seal", db ‖ window)
-value  = XChaCha20-Poly1305(seal, list of endpoint ids)
+value  = random 24-byte nonce ‖ XChaCha20-Poly1305(seal, nonce, CBOR {w, me, p})
 ```
 
-**The item.** The list has the writer first, and then the peers of the writer whose
-`hello` had `pub`, at most 28 ids in total. A node with public discovery off, and a node
-of version 0.1.1, is thus never named in the DHT. The DHT refuses a value above 1000
-bytes. The sequence number of the
-item is the time of the write, so a later write replaces an earlier one.
+**The item.** The sealed CBOR map has three keys:
+
+- `w`: the endpoint id of the writer;
+- `me`: the contact of the writer, in the form of `me` in `hello` (§5), with its relay
+  and at most 4 direct addresses;
+- `p`: endpoint ids of other holders: the writer and the peers of the item that the
+  write replaces, and the peers of the writer whose `hello` had `pub`.
+
+`me` is an addition of the builder (2026-12-02). Without it, a reader finds the address
+of the writer only through the DNS server of Number 0 (§7.1), which a node without
+relays, and the tests, do not have. The ids of `p` have no contact: the reader dials
+them by id.
+
+With the writer, the item names at most 28 ids. The DHT refuses a value above 1000
+bytes, so the writer drops ids from the end of `p` until the value fits. A node with
+public discovery off, and a node of version 0.1.1, is thus never named in the DHT. The
+sequence number of the item is the time of the write in milliseconds, and always above
+the sequence number of the item that it replaces. A write that another write came
+before is tried once more, after a new read.
 
 **The node, one time in each window, with a random delay:**
 
 1. It reads the items of this window and of the window before.
 2. It adds the ids that it does not know to the known peers, with the source `public`.
-   It dials them with the blind opening.
+   It dials them with the blind opening. A known peer from `public` is always dialled
+   with the blind opening.
 3. It writes its own item when no item of this window names it.
+
+The first round comes at once, when the setting goes on, a pending join starts, or the
+node starts. A round that fails comes again after a quarter of a window.
 
 One item for each window is sufficient: a new node needs only one holder that answers,
 and the exchange (§5) gives it the others.
@@ -369,10 +387,27 @@ Each step is a separate piece of work with its own pull request.
      mDNS with relays off and sync; a third node with another database never sees the
      id. It runs on the CI runner; where a network does not pass multicast, this check is
      manual.
-3. **Public discovery (§7).** The spike first. Then tests on `mainline::Testnet`: a node
-   with a pending join of the database id finds a holder, gets the genesis and syncs.
-   Addresses come from `me` data or are given directly in the test, because the test has
-   no DNS server. The tests do not touch the public DHT.
+3. **Public discovery (§7).** Done. The spike on `mainline::Testnet` confirmed a write
+   and a read with a derived key from two nodes, the replacement of an item by a higher
+   sequence number, the refusal of a lower one, and the limit of 1000 bytes. Tests:
+   - `samerootd/tests/public_discovery.rs`,
+     `a_node_joins_with_the_database_id_only_and_receives_a_record`: A turns public
+     discovery on; B joins with the database id only, finds A in the DHT, opens blind,
+     gets the genesis and the records of A, and its pending join ends.
+   - `a_node_with_public_discovery_off_or_offline_writes_nothing_to_the_dht`: no item
+     in the windows around now while public discovery is off, and none while it is on
+     and the node is offline; online again, an item that shows neither the database id
+     nor the endpoint id.
+   - `samerootd/src/public.rs`: the keys of a window, the seal (a party without the
+     database id cannot open an item), the encoding and the trim to 1000 bytes, and a
+     write, a replacement and a refusal on a local test network.
+   - `sameroot-sync/tests/exchange.rs`,
+     `only_a_peer_that_says_pub_counts_as_announcing_publicly`.
+
+   The address of the writer comes from `me` in its item (§7.2), because the tests have
+   no DNS server. The tests start their own `mainline::Testnet` on the loopback address
+   and give it to the nodes with `SAMEROOT_DHT_BOOTSTRAP`; they never touch the public
+   DHT.
 
 ## 12. Left to the builder
 

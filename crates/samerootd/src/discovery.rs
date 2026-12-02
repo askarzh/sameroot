@@ -213,6 +213,9 @@ pub enum Source {
     /// mDNS found it in the local network, and it showed that it holds the database
     /// (design 0005 §6).
     Local,
+    /// An item in the public DHT named it (design 0005 §7.2). Dialled only with the
+    /// blind opening.
+    Public,
 }
 
 impl Source {
@@ -221,6 +224,7 @@ impl Source {
         match self {
             Source::Exchange => "exchange",
             Source::Local => "local",
+            Source::Public => "public",
         }
     }
 
@@ -229,6 +233,7 @@ impl Source {
         match name {
             "exchange" => Some(Source::Exchange),
             "local" => Some(Source::Local),
+            "public" => Some(Source::Public),
             _ => None,
         }
     }
@@ -361,6 +366,23 @@ impl KnownPeers {
         });
         self.entries_changed = true;
         true
+    }
+
+    /// Adds a peer of `db` only when the table has no entry for its endpoint: the
+    /// item that named it is not signed by that peer, so it never replaces a
+    /// contact. Returns true when the table changed.
+    pub fn add_if_unknown(
+        &mut self,
+        db: &Digest,
+        invite: Invite,
+        source: Source,
+        own_endpoint: &str,
+    ) -> bool {
+        let already_known = self
+            .by_database
+            .get(&db.to_hex())
+            .is_some_and(|peers| peers.iter().any(|p| p.invite.endpoint == invite.endpoint));
+        !already_known && self.add(db, invite, source, own_endpoint)
     }
 
     /// Stores the contact that a known peer of `db` said itself, in a session with
@@ -510,6 +532,36 @@ mod tests {
     fn local_is_a_source_of_its_own() {
         assert_eq!(Source::parse(Source::Local.as_str()), Some(Source::Local));
         assert_ne!(Source::Local.as_str(), Source::Exchange.as_str());
+    }
+
+    #[test]
+    fn public_is_a_source_of_its_own() {
+        assert_eq!(Source::parse("public"), Some(Source::Public));
+        assert_eq!(Source::Public.as_str(), "public");
+    }
+
+    #[test]
+    fn a_public_holder_never_replaces_a_known_contact() {
+        let db = database(15);
+        let mut table = KnownPeers::load(table_path("public"));
+        let named = invite(&db, 16);
+        table.add(&db, named.clone(), Source::Exchange, "");
+        let mut id_only = named.clone();
+        id_only.addrs.clear();
+        assert!(!table.add_if_unknown(&db, id_only.clone(), Source::Public, ""));
+        assert_eq!(
+            table.for_db(&db),
+            vec![KnownPeer {
+                invite: named,
+                source: Source::Exchange,
+                last_session_ms: 0,
+            }]
+        );
+        let newcomer = invite(&db, 17);
+        assert!(table.add_if_unknown(&db, newcomer.clone(), Source::Public, ""));
+        assert_eq!(table.for_db(&db)[1].source, Source::Public);
+        let own = invite(&db, 18);
+        assert!(!table.add_if_unknown(&db, own.clone(), Source::Public, &own.endpoint));
     }
 
     #[test]

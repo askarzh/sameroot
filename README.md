@@ -168,7 +168,9 @@ revoked without the others.
 - **Discovery** ([design 0005](docs/design/0005-discovery.md)): nodes tell each other
   the other holders of a database, so the mesh has no centre; holders in one local
   network find each other with mDNS, and a blind opening keeps the database id from a
-  node that does not hold it.
+  node that does not hold it. With public discovery on, holders announce a database in
+  the BitTorrent Mainline DHT under sealed, rotating keys, and a node joins with the
+  database id only (`sameroot join sameroot:join?v=1&db=<id>`).
 - **Shared memory for agents** ([docs/mcp.md](docs/mcp.md)): an MCP server for
   Claude Code, Codex, Antigravity or any MCP client, with values encrypted and key
   names hidden. With `SAMEROOT_SUBSPACE=shared`, each agent writes under its own name
@@ -181,7 +183,6 @@ Not yet:
 - signed snapshots, light-client proof APIs;
 - key rotation at succession, and carrying subspaces other than the owner's;
 - proof of work in the node's own writes;
-- public discovery of the holders of a database (design 0005, step 3);
 - a void of a key that has no certificate from the command line: an agent's key in the
   shared subspace cannot be revoked with `sameroot void` yet;
 - a frozen specification.

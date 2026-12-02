@@ -32,10 +32,16 @@ node:
   list [prefix] [--all|--shared]  list current values in this node's subspace
                                   (--all: every subspace, strangers' included;
                                   --shared: the shared subspace)
-  invite                          print an invite to the database
-  join <invite>                   replicate a database through a peer
+  invite [--public]               print an invite to the database; --public: the
+                                  short form with the database id only, for public
+                                  discovery
+  join <invite>                   replicate a database through a peer, or, with the
+                                  short form, through the holders that announce it
+                                  in the public DHT
   peers                           the known holders of the database, and how each
                                   was found
+  discover public [on|off]        announce the database in the public DHT and find
+                                  its holders there (on), or stop (off; the default)
   offline [on|off]                close every peer connection and stop dialling (on),
                                   or reconnect (off); writes stay local meanwhile.
                                   A restart of the node turns it off
@@ -295,6 +301,19 @@ fn run(args: Vec<String>) -> Result<(), String> {
             if r.flag("offline") == Some(true) {
                 println!("offline   no peer connections (`sameroot offline off` to reconnect)");
             }
+            for pending in r.list("pendingJoins").unwrap_or(&[]) {
+                let Value::Map(pending) = pending else {
+                    continue;
+                };
+                let last_read = match pending.uint("lastRead") {
+                    Some(ms) => format!("{} s ago", now_ms().saturating_sub(ms) / 1000),
+                    None => "not yet".to_owned(),
+                };
+                println!(
+                    "joining   {} · looks for holders in the public DHT · last read {last_read}",
+                    short(pending.text("db").unwrap_or("?"), 16)
+                );
+            }
             for d in r.list("databases").unwrap_or(&[]) {
                 let Value::Map(d) = d else { continue };
                 let peers = d.list("peers").map_or(0, <[Value]>::len);
@@ -326,7 +345,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
                             _ => None,
                         })
                         .collect();
-                    println!("          known: {}", by_source.join(", "));
+                    println!(
+                        "          known: {} · public discovery {}",
+                        by_source.join(", "),
+                        if d.flag("public") == Some(true) {
+                            "on"
+                        } else {
+                            "off"
+                        }
+                    );
                 }
                 if let Some(rules) = d.text("rules") {
                     println!("          rules: {rules}");
@@ -471,13 +498,52 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 .text("invite")
                 .unwrap_or("")
         ),
+        ["invite", "--public"] => {
+            let mut m = request("invite");
+            m.insert("public", Value::Bool(true));
+            let r = rpc(with_db(m))?;
+            println!("{}", r.text("invite").unwrap_or(""));
+            if r.flag("public") != Some(true) {
+                eprintln!(
+                    "note: public discovery is off for this database on this node; \
+                     `sameroot discover public on` announces it"
+                );
+            }
+        }
         ["join", invite] => {
             let mut m = request("join");
             m.insert("invite", Value::Text((*invite).into()));
             let r = rpc(m)?;
+            let db = short(r.text("db").unwrap_or("?"), 16);
+            if r.flag("pending") == Some(true) {
+                println!(
+                    "joining {db} through the holders in the public DHT — check `sameroot status`"
+                );
+            } else {
+                println!("joining {db} — check `sameroot status`");
+            }
+        }
+        ["discover", "public", rest @ ..] => {
+            let mut m = request("discover");
+            match rest {
+                [] => {}
+                ["on"] => {
+                    m.insert("public", Value::Bool(true));
+                }
+                ["off"] => {
+                    m.insert("public", Value::Bool(false));
+                }
+                _ => return Err("usage: sameroot discover public [on|off]".into()),
+            }
+            let r = rpc(with_db(m))?;
             println!(
-                "joining {} — check `sameroot status`",
-                short(r.text("db").unwrap_or("?"), 16)
+                "public discovery of {}: {}",
+                short(r.text("db").unwrap_or("?"), 16),
+                if r.flag("public") == Some(true) {
+                    "on"
+                } else {
+                    "off"
+                }
             );
         }
         ["cert", "add", cert] => {

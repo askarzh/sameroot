@@ -6,9 +6,10 @@
 //! [`Values`] trait) and fetches the rest by hash on its own, with iroh-blobs.
 //!
 //! 1. `hello` both ways: protocol version, a nonce, the database, whether the sender
-//!    still needs the genesis, and its clock. Two optional keys serve the exchange of
-//!    peers (design 0005 §5): `px` (the sender reads `peers`) and `me` (how to reach
-//!    the sender, opaque to this crate). A session that gets no `hello` within
+//!    still needs the genesis, and its clock. Three optional keys serve discovery
+//!    (design 0005 §5): `px` (the sender reads `peers`), `me` (how to reach the
+//!    sender, opaque to this crate), and `pub` (the sender announces this database
+//!    in the public DHT, design 0005 §7.2). A session that gets no `hello` within
 //!    [`HELLO_TIMEOUT`] ends with an error.
 //! 2. `root` both ways: the ledger root and record count; again when the root
 //!    changes, at most once per second.
@@ -100,10 +101,12 @@ pub struct Exchange {
     pub accepts_peers: bool,
     /// Say `me`: how to reach this side. Opaque here; the node defines it.
     pub contact: Option<Value>,
+    /// Say `pub`: this side announces the database in the public DHT.
+    pub announces_publicly: bool,
 }
 
 impl Exchange {
-    /// No exchange: no `px`, no `me`, and `peers` messages are ignored.
+    /// No exchange: no `px`, no `me`, no `pub`, and `peers` messages are ignored.
     pub fn off() -> Exchange {
         Exchange::default()
     }
@@ -304,6 +307,12 @@ enum Control {
     Push(Vec<Digest>),
 }
 
+/// Where a session keeps what the peer said about discovery in its `hello`.
+struct PeerSaid<'a> {
+    contact: &'a Mutex<Option<Value>>,
+    announces_publicly: &'a AtomicBool,
+}
+
 /// The newest list of peers that the node offers through a session. A newer list
 /// replaces it, so offers never pile up.
 type LatestOffer = Arc<Mutex<Option<Vec<OfferedPeer>>>>;
@@ -314,6 +323,7 @@ pub struct Session {
     alive: Arc<AtomicBool>,
     control: mpsc::UnboundedSender<Control>,
     peer_contact: Arc<Mutex<Option<Value>>>,
+    peer_announces_publicly: Arc<AtomicBool>,
     latest_offer: LatestOffer,
 }
 
@@ -347,6 +357,12 @@ impl Session {
     /// What the peer said in `me`, once its `hello` for this database arrived.
     pub fn peer_contact(&self) -> Option<Value> {
         self.peer_contact.lock().expect("peer contact").clone()
+    }
+
+    /// True when the peer said `pub` in its `hello` for this database: it announces
+    /// the database in the public DHT, so it agreed to be named there.
+    pub fn peer_announces_publicly(&self) -> bool {
+        self.peer_announces_publicly.load(Ordering::SeqCst)
     }
 }
 
@@ -943,11 +959,13 @@ where
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
     let alive = Arc::new(AtomicBool::new(true));
     let peer_contact = Arc::new(Mutex::new(None));
+    let peer_announces_publicly = Arc::new(AtomicBool::new(false));
     let latest_offer = LatestOffer::default();
     let _ = ready.send(Session {
         alive: alive.clone(),
         control: control_tx,
         peer_contact: peer_contact.clone(),
+        peer_announces_publicly: peer_announces_publicly.clone(),
         latest_offer: latest_offer.clone(),
     });
 
@@ -997,7 +1015,10 @@ where
         &mut in_rx,
         &mut control_rx,
         &exchange,
-        &peer_contact,
+        &PeerSaid {
+            contact: &peer_contact,
+            announces_publicly: &peer_announces_publicly,
+        },
         &latest_offer,
     )
     .await;
@@ -1028,7 +1049,7 @@ async fn session<V: Values>(
     in_rx: &mut mpsc::Receiver<Result<Value>>,
     control_rx: &mut mpsc::UnboundedReceiver<Control>,
     exchange: &Exchange,
-    peer_contact: &Mutex<Option<Value>>,
+    peer_said: &PeerSaid<'_>,
     latest_offer: &LatestOffer,
 ) -> Result<()> {
     let send = |v: Value| outbox.send(&v);
@@ -1061,6 +1082,9 @@ async fn session<V: Values>(
     {
         hello.insert("me", contact.clone());
     }
+    if exchanges_peers && exchange.announces_publicly {
+        hello.insert("pub", Value::Bool(true));
+    }
     if !stub.is_empty() {
         hello.insert(
             "forwards",
@@ -1092,7 +1116,10 @@ async fn session<V: Values>(
     }
     let peer_accepts_peers = matches!(peer.get("px"), Some(Value::Bool(true)));
     if let Some(contact) = peer.get("me").filter(|c| valid_contact(c)) {
-        *peer_contact.lock().expect("peer contact") = Some(contact.clone());
+        *peer_said.contact.lock().expect("peer contact") = Some(contact.clone());
+    }
+    if matches!(peer.get("pub"), Some(Value::Bool(true))) {
+        peer_said.announces_publicly.store(true, Ordering::SeqCst);
     }
     let mut offer = PeerOffer::default();
     let mut peers_received_at: Option<Instant> = None;

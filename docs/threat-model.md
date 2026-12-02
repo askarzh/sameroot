@@ -71,6 +71,12 @@ time, not by the claimed one.
   address that iroh learned for the machine. It does not see which databases
   the machine holds: a found node is dialled with a blind opening, which only a holder
   of the database can compute and answer, and the id is said only after the answer.
+- With public discovery (design 0005 §7), the nodes of the Mainline DHT see the IP
+  address of a node that reads or writes, and the key of the item. The key changes in
+  each window and does not give the database id. The value is sealed.
+- A party with the database id finds each holder that announces, with the addresses
+  of the writer of each item, and it can replace the item of a window. The cost is
+  dials that fail, or no discovery in that window. A found holder is dialled blind.
 - Use throwaway databases in demos, screenshots and bug reports.
 
 ## Not protected

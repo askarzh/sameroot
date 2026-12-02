@@ -213,29 +213,95 @@ impl Invite {
 
     /// Parses an invite string; unknown parameters are ignored, an unknown `v` is refused.
     pub fn parse(s: &str) -> Result<Invite, String> {
+        let fields = InviteFields::parse(s)?;
+        Ok(Invite {
+            db: fields.db,
+            endpoint: fields.endpoint.ok_or("invite has no id")?,
+            relay: fields.relay,
+            addrs: fields.addrs,
+        })
+    }
+
+    /// The short invite with the database id only (design 0005 §7.2):
+    /// `sameroot:join?v=1&db=<hex>`.
+    pub fn render_database_only(db: &str) -> String {
+        format!("sameroot:join?v=1&db={}", pct_encode(db))
+    }
+}
+
+/// What `sameroot join` takes: a full invite through one peer, or the short form with
+/// the database id only, whose holders come from public discovery (design 0005 §7.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JoinInvite {
+    /// The full form: the database and one peer to reach it through.
+    ThroughPeer(Invite),
+    /// The short form: the database id (hex) only.
+    DatabaseOnly {
+        /// Database id (hex).
+        db: String,
+    },
+}
+
+impl JoinInvite {
+    /// Parses either form. The short form must not carry a relay or addresses, as
+    /// they would belong to no endpoint.
+    pub fn parse(s: &str) -> Result<JoinInvite, String> {
+        let fields = InviteFields::parse(s)?;
+        match fields.endpoint {
+            Some(endpoint) => Ok(JoinInvite::ThroughPeer(Invite {
+                db: fields.db,
+                endpoint,
+                relay: fields.relay,
+                addrs: fields.addrs,
+            })),
+            None if fields.relay.is_some() || !fields.addrs.is_empty() => {
+                Err("invite has addresses but no id".into())
+            }
+            None => Ok(JoinInvite::DatabaseOnly { db: fields.db }),
+        }
+    }
+
+    /// The database id (hex) of either form.
+    pub fn db(&self) -> &str {
+        match self {
+            JoinInvite::ThroughPeer(invite) => &invite.db,
+            JoinInvite::DatabaseOnly { db } => db,
+        }
+    }
+}
+
+struct InviteFields {
+    db: String,
+    endpoint: Option<String>,
+    relay: Option<String>,
+    addrs: Vec<String>,
+}
+
+impl InviteFields {
+    fn parse(s: &str) -> Result<InviteFields, String> {
         let query = s
             .strip_prefix("sameroot:join?")
             .ok_or("not a sameroot invite")?;
-        let (mut v, mut db, mut endpoint, mut relay, mut addrs) =
+        let (mut version, mut db, mut endpoint, mut relay, mut addrs) =
             (None, None, None, None, Vec::new());
         for pair in query.split('&') {
-            let (k, val) = pair.split_once('=').ok_or("malformed invite")?;
-            let val = pct_decode(val).ok_or("malformed invite")?;
-            match k {
-                "v" => v = Some(val),
-                "db" => db = Some(val),
-                "id" => endpoint = Some(val),
-                "relay" => relay = Some(val),
-                "addr" => addrs.push(val),
+            let (key, encoded) = pair.split_once('=').ok_or("malformed invite")?;
+            let decoded = pct_decode(encoded).ok_or("malformed invite")?;
+            match key {
+                "v" => version = Some(decoded),
+                "db" => db = Some(decoded),
+                "id" => endpoint = Some(decoded),
+                "relay" => relay = Some(decoded),
+                "addr" => addrs.push(decoded),
                 _ => {}
             }
         }
-        if v.as_deref() != Some("1") {
+        if version.as_deref() != Some("1") {
             return Err("unsupported invite version".into());
         }
-        Ok(Invite {
+        Ok(InviteFields {
             db: db.ok_or("invite has no db")?,
-            endpoint: endpoint.ok_or("invite has no id")?,
+            endpoint,
             relay,
             addrs,
         })
@@ -261,6 +327,34 @@ mod tests {
             Invite::parse("sameroot:join?v=1&db=x").is_err(),
             "no endpoint"
         );
+    }
+
+    #[test]
+    fn a_join_invite_takes_the_full_and_the_short_form() {
+        let full = Invite {
+            db: "ab".repeat(32),
+            endpoint: "cd".repeat(32),
+            relay: None,
+            addrs: vec!["192.0.2.1:7000".into()],
+        };
+        assert_eq!(
+            JoinInvite::parse(&full.render()).unwrap(),
+            JoinInvite::ThroughPeer(full.clone())
+        );
+        let short = Invite::render_database_only(&full.db);
+        assert_eq!(short, format!("sameroot:join?v=1&db={}", full.db));
+        let parsed = JoinInvite::parse(&short).unwrap();
+        assert_eq!(
+            parsed,
+            JoinInvite::DatabaseOnly {
+                db: full.db.clone()
+            }
+        );
+        assert_eq!(parsed.db(), full.db);
+        assert!(Invite::parse(&short).is_err());
+        assert!(JoinInvite::parse("sameroot:join?v=1&db=ab&addr=192.0.2.1:7000").is_err());
+        assert!(JoinInvite::parse("sameroot:join?v=2&db=ab").is_err());
+        assert!(JoinInvite::parse("sameroot:join?v=1&id=cd").is_err());
     }
 
     fn read(bytes: Vec<u8>) -> std::io::Result<Option<Map>> {
