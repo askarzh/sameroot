@@ -1,12 +1,14 @@
 //! Discovery of the nodes that hold a database (design 0005): the settings, the
-//! contact that a node says in `hello`, and the table of known peers.
+//! contact that a node says in `hello`, the table of known peers, the back-off of
+//! failed dials, and the refusals of local endpoints.
 //!
 //! The table lives in the file `known` of the home directory, one line per peer:
 //! `<db hex> <source> <last session ms> <invite>`. Bad lines are skipped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 use sameroot_core::Digest;
@@ -20,6 +22,16 @@ pub const MAX_KNOWN_PER_DATABASE: usize = 64;
 pub const SESSION_TIME_SAVE_INTERVAL_MS: u64 = 60_000;
 /// Least time between two writes of the table when entries changed.
 pub const ENTRY_SAVE_INTERVAL_MS: u64 = 10_000;
+/// Most addresses in a contact; a contact with more gives no invite.
+pub const MAX_CONTACT_ADDRESSES: usize = 16;
+/// Longest relay URL in a contact; a contact with a longer one gives no invite.
+pub const MAX_CONTACT_RELAY_LENGTH: usize = 256;
+/// How long a known peer is skipped after its first failed dial.
+pub const FIRST_DIAL_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// The longest time a known peer is skipped after failed dials.
+pub const MAX_DIAL_BACKOFF: Duration = Duration::from_secs(3600);
+/// Most endpoints that the dial back-off remembers; above it, the expired ones go.
+pub const MAX_DIAL_BACKOFF_ENTRIES: usize = 4096;
 
 /// Which kinds of discovery run (`SAMEROOT_DISCOVERY`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +88,9 @@ pub fn contact_of(relay: Option<&str>, addrs: &[String]) -> Value {
 }
 
 /// An invite to `db` through an offered peer; `None` for an endpoint id that is not
-/// valid, or a contact that is not the map of [`contact_of`].
+/// valid, or a contact that is not the map of [`contact_of`], has more than
+/// [`MAX_CONTACT_ADDRESSES`] addresses, or a relay longer than
+/// [`MAX_CONTACT_RELAY_LENGTH`].
 pub fn invite_from_offer(db: &Digest, peer: &OfferedPeer) -> Option<Invite> {
     let endpoint = EndpointId::from_bytes(&peer.endpoint).ok()?;
     let Value::Map(contact) = &peer.contact else {
@@ -84,12 +98,12 @@ pub fn invite_from_offer(db: &Digest, peer: &OfferedPeer) -> Option<Invite> {
     };
     let relay = match contact.get("relay") {
         None => None,
-        Some(Value::Text(relay)) => Some(relay.clone()),
+        Some(Value::Text(relay)) if relay.len() <= MAX_CONTACT_RELAY_LENGTH => Some(relay.clone()),
         Some(_) => return None,
     };
     let addrs = match contact.get("addrs") {
         None => Vec::new(),
-        Some(Value::Array(items)) => items
+        Some(Value::Array(items)) if items.len() <= MAX_CONTACT_ADDRESSES => items
             .iter()
             .map(|item| match item {
                 Value::Text(addr) => Some(addr.clone()),
@@ -104,6 +118,91 @@ pub fn invite_from_offer(db: &Digest, peer: &OfferedPeer) -> Option<Invite> {
         relay,
         addrs,
     })
+}
+
+/// The offer of a peer of `db` as this node passes it on: only a contact that gives
+/// an invite, written again in the normal form of [`contact_of`]. A contact with
+/// other keys or deep nesting never reaches a third node.
+pub fn offer_in_normal_form(db: &Digest, peer: &OfferedPeer) -> Option<OfferedPeer> {
+    let invite = invite_from_offer(db, peer)?;
+    Some(OfferedPeer {
+        endpoint: peer.endpoint,
+        contact: contact_of(invite.relay.as_deref(), &invite.addrs),
+    })
+}
+
+/// Known peers whose dial failed: each is skipped for a time that starts at
+/// [`FIRST_DIAL_BACKOFF`] and doubles with each failure up to [`MAX_DIAL_BACKOFF`],
+/// so that other candidates get their turn. A dial that succeeds clears it.
+#[derive(Default)]
+pub struct DialBackoff {
+    failures_by_endpoint: HashMap<String, (u32, Instant)>,
+}
+
+impl DialBackoff {
+    /// True while `endpoint` is skipped.
+    pub fn is_waiting(&self, endpoint: &str, now: Instant) -> bool {
+        self.failures_by_endpoint
+            .get(endpoint)
+            .is_some_and(|(_, retry_at)| now < *retry_at)
+    }
+
+    /// Notes a failed dial of `endpoint` at `now`.
+    pub fn record_failure(&mut self, endpoint: &str, now: Instant) {
+        if self.failures_by_endpoint.len() >= MAX_DIAL_BACKOFF_ENTRIES {
+            self.failures_by_endpoint
+                .retain(|_, (_, retry_at)| now < *retry_at);
+        }
+        let failures = self
+            .failures_by_endpoint
+            .get(endpoint)
+            .map_or(0, |(count, _)| *count)
+            .saturating_add(1);
+        let wait = FIRST_DIAL_BACKOFF
+            .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1).min(16)))
+            .min(MAX_DIAL_BACKOFF);
+        self.failures_by_endpoint
+            .insert(endpoint.to_owned(), (failures, now + wait));
+    }
+
+    /// Notes a dial of `endpoint` that succeeded.
+    pub fn record_success(&mut self, endpoint: &str) {
+        self.failures_by_endpoint.remove(endpoint);
+    }
+}
+
+/// How long a local endpoint that refused a blind opening for a database is not
+/// tried again for it.
+pub const LOCAL_REFUSAL_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+/// Local endpoints that refused a blind opening, by database, with the time of the
+/// refusal. A refusal ends after [`LOCAL_REFUSAL_LIFETIME`]: a busy holder can answer
+/// as a stranger, and a node can join the database later.
+#[derive(Default)]
+pub struct LocalRefusals {
+    refused_at: HashMap<(EndpointId, Digest), Instant>,
+}
+
+impl LocalRefusals {
+    /// True while `endpoint` counts as not a holder of `db`.
+    pub fn is_refused(&self, endpoint: &EndpointId, db: &Digest, now: Instant) -> bool {
+        self.refused_at
+            .get(&(*endpoint, *db))
+            .is_some_and(|at| now.saturating_duration_since(*at) < LOCAL_REFUSAL_LIFETIME)
+    }
+
+    /// Notes a refusal of `db` by `endpoint` at `now`, and forgets the ones that
+    /// ended.
+    pub fn record(&mut self, endpoint: EndpointId, db: Digest, now: Instant) {
+        self.refused_at
+            .retain(|_, at| now.saturating_duration_since(*at) < LOCAL_REFUSAL_LIFETIME);
+        self.refused_at.insert((endpoint, db), now);
+    }
+
+    /// Forgets every refusal of `endpoint`.
+    pub fn forget(&mut self, endpoint: &EndpointId) {
+        self.refused_at.retain(|(known, _), _| known != endpoint);
+    }
 }
 
 /// How a known peer was found.
@@ -499,6 +598,102 @@ mod tests {
             contact: Value::Map(bad_addrs),
         };
         assert!(invite_from_offer(&database(1), &offer).is_none());
+    }
+
+    #[test]
+    fn a_deeply_nested_contact_is_not_passed_on() {
+        let db = database(1);
+        let mut nested = Value::Text("deep".into());
+        for _ in 0..14 {
+            nested = Value::Array(vec![nested]);
+        }
+        let mut nested_in_addrs = Map::new();
+        nested_in_addrs.insert("addrs", nested.clone());
+        let offer = OfferedPeer {
+            endpoint: *endpoint(9).as_bytes(),
+            contact: Value::Map(nested_in_addrs),
+        };
+        assert!(offer_in_normal_form(&db, &offer).is_none());
+
+        let mut nested_in_other_key = Map::new();
+        nested_in_other_key
+            .insert("relay", Value::Text("https://relay.example/".into()))
+            .insert(
+                "addrs",
+                Value::Array(vec![Value::Text("192.0.2.1:7000".into())]),
+            )
+            .insert("extra", nested);
+        let offer = OfferedPeer {
+            endpoint: *endpoint(9).as_bytes(),
+            contact: Value::Map(nested_in_other_key),
+        };
+        let passed_on = offer_in_normal_form(&db, &offer).unwrap();
+        assert_eq!(passed_on.endpoint, offer.endpoint);
+        assert_eq!(
+            passed_on.contact,
+            contact_of(
+                Some("https://relay.example/"),
+                &["192.0.2.1:7000".to_owned()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_contact_with_too_many_addresses_or_a_long_relay_gives_no_invite() {
+        let db = database(1);
+        let many: Vec<String> = (0..=MAX_CONTACT_ADDRESSES)
+            .map(|i| format!("192.0.2.1:{}", 7000 + i))
+            .collect();
+        let offer = OfferedPeer {
+            endpoint: *endpoint(9).as_bytes(),
+            contact: contact_of(None, &many),
+        };
+        assert!(invite_from_offer(&db, &offer).is_none());
+        let long_relay = format!("https://{}.example/", "r".repeat(MAX_CONTACT_RELAY_LENGTH));
+        let offer = OfferedPeer {
+            endpoint: *endpoint(9).as_bytes(),
+            contact: contact_of(Some(&long_relay), &many[..1]),
+        };
+        assert!(invite_from_offer(&db, &offer).is_none());
+        let offer = OfferedPeer {
+            endpoint: *endpoint(9).as_bytes(),
+            contact: contact_of(None, &many[..MAX_CONTACT_ADDRESSES]),
+        };
+        assert!(invite_from_offer(&db, &offer).is_some());
+    }
+
+    #[test]
+    fn a_failed_dial_waits_longer_each_time_and_success_clears_it() {
+        let start = Instant::now();
+        let mut backoff = DialBackoff::default();
+        assert!(!backoff.is_waiting("a", start));
+        backoff.record_failure("a", start);
+        assert!(backoff.is_waiting("a", start + FIRST_DIAL_BACKOFF - Duration::from_secs(1)));
+        assert!(!backoff.is_waiting("a", start + FIRST_DIAL_BACKOFF));
+        assert!(!backoff.is_waiting("b", start));
+        backoff.record_failure("a", start);
+        assert!(backoff.is_waiting("a", start + FIRST_DIAL_BACKOFF));
+        assert!(!backoff.is_waiting("a", start + 2 * FIRST_DIAL_BACKOFF));
+        for _ in 0..40 {
+            backoff.record_failure("a", start);
+        }
+        assert!(backoff.is_waiting("a", start + MAX_DIAL_BACKOFF - Duration::from_secs(1)));
+        assert!(!backoff.is_waiting("a", start + MAX_DIAL_BACKOFF));
+        backoff.record_success("a");
+        assert!(!backoff.is_waiting("a", start));
+    }
+
+    #[test]
+    fn a_local_refusal_ends_after_its_lifetime() {
+        let start = Instant::now();
+        let (db, other_db) = (database(30), database(31));
+        let mut refusals = LocalRefusals::default();
+        refusals.record(endpoint(32), db, start);
+        assert!(refusals.is_refused(&endpoint(32), &db, start));
+        assert!(!refusals.is_refused(&endpoint(32), &other_db, start));
+        assert!(!refusals.is_refused(&endpoint(32), &db, start + LOCAL_REFUSAL_LIFETIME));
+        refusals.forget(&endpoint(32));
+        assert!(!refusals.is_refused(&endpoint(32), &db, start));
     }
 
     #[test]

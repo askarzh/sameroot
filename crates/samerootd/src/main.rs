@@ -26,8 +26,8 @@
 mod discovery;
 
 use discovery::{
-    DiscoverySettings, KnownPeers, Source, blind_opening, blind_reply, contact_of,
-    invite_from_address, invite_from_offer,
+    DialBackoff, DiscoverySettings, KnownPeer, KnownPeers, LocalRefusals, Source, blind_opening,
+    blind_reply, contact_of, invite_from_address, invite_from_offer, offer_in_normal_form,
 };
 use iroh::address_lookup::AddrFilter;
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
@@ -70,6 +70,14 @@ const REDIAL: Duration = Duration::from_secs(15);
 const TARGET_SESSIONS: usize = 8;
 /// How long the dial of one known peer may take.
 const KNOWN_PEER_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a blind dial may take: longer than [`HELLO_TIMEOUT`], so that the wait
+/// for the reply ends first and tells why.
+const BLIND_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// The error of a dial that ran out of time.
+const NO_ANSWER: &str = "no answer";
+/// The error of a blind dial whose reply does not prove that the peer holds the
+/// database.
+const WRONG_BLIND_REPLY: &str = "wrong reply to the blind opening";
 /// Dial errors remembered so that each is logged once; the memory is cleared above it.
 const MAX_LOGGED_DIAL_ERRORS: usize = 4096;
 /// The error of a blind dial to a node that does not hold the database: normal in
@@ -363,7 +371,9 @@ struct Node {
     /// The endpoints that mDNS sees now, with their newest addresses (design 0005 §6).
     local_peers: Mutex<HashMap<EndpointId, EndpointAddr>>,
     /// Local endpoints that answered a blind opening as not a holder, by database.
-    local_refusals: Mutex<HashSet<(EndpointId, Digest)>>,
+    local_refusals: Mutex<LocalRefusals>,
+    /// Known peers whose dial failed lately, so that other candidates get their turn.
+    known_peer_backoff: Mutex<DialBackoff>,
     events: mpsc::UnboundedSender<Event>,
     /// Value hashes being fetched now.
     fetching: Mutex<HashSet<Digest>>,
@@ -404,16 +414,23 @@ impl Node {
         self.offline.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Keeps a ledger connection, so that `offline` can close it.
-    fn track_connection(&self, conn: &Connection) {
+    /// Keeps a connection, so that `offline` can close it. While the node is offline
+    /// it closes the connection instead and returns false; the check is under the
+    /// lock of the list, so a connection cannot slip in after `offline` emptied it.
+    fn track_connection(&self, conn: &Connection) -> bool {
         let mut connections = self.connections.lock().expect("connections");
+        if self.is_offline() {
+            conn.close(0u32.into(), b"offline");
+            return false;
+        }
         connections.retain(|c| c.close_reason().is_none());
         connections.push(conn.clone());
+        true
     }
 
-    /// Goes offline (closes every ledger connection; no dials and no accepts until
-    /// it goes online again) or online. Writes stay local while offline and reach the
-    /// peers after it.
+    /// Goes offline (closes every peer connection, of the ledger and of values; no
+    /// dials and no accepts until it goes online again) or online. Writes stay local
+    /// while offline and reach the peers after it.
     fn set_offline(&self, offline: bool) {
         self.offline
             .store(offline, std::sync::atomic::Ordering::SeqCst);
@@ -468,12 +485,11 @@ impl Node {
         }
     }
 
-    /// Offers each session the other peers of its database that said `me`, and
-    /// notes the sessions with known peers.
-    fn exchange_peers(&self) {
-        if !self.discovery.exchange {
-            return;
-        }
+    /// Offers each session the other peers of its database whose `me` gives an
+    /// invite, in the normal form of a contact (when the exchange runs). Notes the
+    /// sessions with known peers in any case, so that the most recent ones are dialled
+    /// first.
+    fn exchange_peers_and_note_sessions(&self) {
         let open: Vec<(Digest, EndpointId, Session)> = {
             let mut sessions = self.sessions.lock().expect("sessions");
             sessions.retain(|(_, _, s)| s.is_open());
@@ -488,31 +504,10 @@ impl Node {
             if self.is_retired(&db) {
                 continue;
             }
-            let mut named: Vec<OfferedPeer> = Vec::new();
-            for (peer, session) in &sessions {
-                if let Some(contact) = session.peer_contact()
-                    && !named.iter().any(|n| n.endpoint == *peer.as_bytes())
-                {
-                    named.push(OfferedPeer {
-                        endpoint: *peer.as_bytes(),
-                        contact,
-                    });
-                }
-            }
-            for (peer, session) in &sessions {
-                let others = named
-                    .iter()
-                    .filter(|n| n.endpoint != *peer.as_bytes())
-                    .cloned()
-                    .collect();
-                session.offer_peers(others);
+            if self.discovery.exchange {
+                self.offer_named_peers(&db, &sessions);
             }
             let mut known = self.known.lock().expect("known");
-            for peer in &named {
-                if let Some(invite) = invite_from_offer(&db, peer) {
-                    known.update_from_session(&db, invite);
-                }
-            }
             for (peer, _) in &sessions {
                 known.mark_session(&db, &peer.to_string(), now);
             }
@@ -522,9 +517,44 @@ impl Node {
         }
     }
 
+    /// Offers each session of `db` the other sessions' peers, and stores the contact
+    /// that each known peer said itself.
+    fn offer_named_peers(&self, db: &Digest, sessions: &[(EndpointId, Session)]) {
+        let mut named: Vec<OfferedPeer> = Vec::new();
+        for (peer, session) in sessions {
+            if let Some(contact) = session.peer_contact()
+                && !named.iter().any(|n| n.endpoint == *peer.as_bytes())
+                && let Some(offer) = offer_in_normal_form(
+                    db,
+                    &OfferedPeer {
+                        endpoint: *peer.as_bytes(),
+                        contact,
+                    },
+                )
+            {
+                named.push(offer);
+            }
+        }
+        for (peer, session) in sessions {
+            let others = named
+                .iter()
+                .filter(|n| n.endpoint != *peer.as_bytes())
+                .cloned()
+                .collect();
+            session.offer_peers(others);
+        }
+        let mut known = self.known.lock().expect("known");
+        for peer in &named {
+            if let Some(invite) = invite_from_offer(db, peer) {
+                known.update_from_session(db, invite);
+            }
+        }
+    }
+
     /// Known peers to dial: for each database with fewer than [`TARGET_SESSIONS`]
-    /// sessions, those without a session, the most recent session first.
-    fn known_peers_to_dial(&self) -> Vec<(Digest, Invite)> {
+    /// sessions, those without a session and not waiting after a failed dial, the
+    /// most recent session first.
+    fn known_peers_to_dial(&self) -> Vec<(Digest, KnownPeer)> {
         if !self.discovery.exchange && !self.discovery.local {
             return Vec::new();
         }
@@ -536,18 +566,44 @@ impl Node {
             }
             let connected = self.peers(&db);
             let room = TARGET_SESSIONS.saturating_sub(connected.len());
-            let mut candidates: Vec<_> = self
-                .known
-                .lock()
-                .expect("known")
-                .for_db(&db)
+            let known_of_db = self.known.lock().expect("known").for_db(&db);
+            let now = Instant::now();
+            let backoff = self.known_peer_backoff.lock().expect("known peer backoff");
+            let mut candidates: Vec<_> = known_of_db
                 .into_iter()
                 .filter(|p| !connected.iter().any(|c| c.to_string() == p.invite.endpoint))
+                .filter(|p| !backoff.is_waiting(&p.invite.endpoint, now))
                 .collect();
             candidates.sort_by_key(|p| std::cmp::Reverse(p.last_session_ms));
-            to_dial.extend(candidates.into_iter().take(room).map(|p| (db, p.invite)));
+            to_dial.extend(candidates.into_iter().take(room).map(|p| (db, p)));
         }
         to_dial
+    }
+
+    /// Dials a known peer of `db` within its time limit: with the blind opening when
+    /// the local network found it (design 0005 §4), else with the plain one. A failed
+    /// dial makes the peer wait (see [`DialBackoff`]); a dial while offline does not.
+    async fn dial_known_peer(self: &Arc<Self>, db: Digest, peer: &KnownPeer) -> Result<(), String> {
+        let result = match peer.source {
+            Source::Local => match endpoint_addr_of(&peer.invite) {
+                Ok(addr) => tokio::time::timeout(BLIND_DIAL_TIMEOUT, self.dial_blind(db, addr))
+                    .await
+                    .unwrap_or_else(|_| Err(NO_ANSWER.into())),
+                Err(e) => Err(e),
+            },
+            Source::Exchange => {
+                tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, self.dial(db, &peer.invite))
+                    .await
+                    .unwrap_or_else(|_| Err(NO_ANSWER.into()))
+            }
+        };
+        let mut backoff = self.known_peer_backoff.lock().expect("known peer backoff");
+        match &result {
+            Ok(()) => backoff.record_success(&peer.invite.endpoint),
+            Err(e) if e == OFFLINE => {}
+            Err(_) => backoff.record_failure(&peer.invite.endpoint, Instant::now()),
+        }
+        result
     }
 
     /// The peers this node has a session with for `db`.
@@ -776,29 +832,22 @@ impl Node {
         if self.is_offline() {
             return Err(OFFLINE.into());
         }
-        let id: EndpointId = invite
-            .endpoint
-            .parse()
-            .map_err(|e| format!("endpoint id: {e}"))?;
+        let addr = endpoint_addr_of(invite)?;
+        let id = addr.id;
         if self.connected(&db, &id) {
             return Ok(());
         }
-        let mut addr = EndpointAddr::new(id);
-        if let Some(relay) = invite.relay.as_deref().and_then(|r| r.parse().ok()) {
-            addr = addr.with_relay_url(relay);
+        let dialled = ClosedUnlessKept(Some(
+            self.endpoint
+                .connect(addr, ALPN)
+                .await
+                .map_err(|e| format!("connect: {e}"))?,
+        ));
+        if !self.track_connection(dialled.connection()) {
+            return Err(OFFLINE.into());
         }
-        for a in &invite.addrs {
-            if let Ok(sa) = a.parse() {
-                addr = addr.with_ip_addr(sa);
-            }
-        }
-        let conn = self
-            .endpoint
-            .connect(addr, ALPN)
-            .await
-            .map_err(|e| format!("connect: {e}"))?;
-        self.track_connection(&conn);
-        let (mut send, recv) = conn
+        let (mut send, recv) = dialled
+            .connection()
             .open_bi()
             .await
             .map_err(|e| format!("open stream: {e}"))?;
@@ -810,7 +859,7 @@ impl Node {
             id.fmt_short(),
             &db.to_hex()[..12]
         ));
-        self.spawn_session(db, id, tokio::io::join(recv, send), conn);
+        self.spawn_session(db, id, tokio::io::join(recv, send), dialled.keep());
         Ok(())
     }
 
@@ -824,13 +873,17 @@ impl Node {
         if self.connected(&db, &id) {
             return Ok(());
         }
-        let conn = self
-            .endpoint
-            .connect(addr, ALPN)
-            .await
-            .map_err(|e| format!("connect: {e}"))?;
-        self.track_connection(&conn);
-        let (mut send, mut recv) = conn
+        let dialled = ClosedUnlessKept(Some(
+            self.endpoint
+                .connect(addr, ALPN)
+                .await
+                .map_err(|e| format!("connect: {e}"))?,
+        ));
+        if !self.track_connection(dialled.connection()) {
+            return Err(OFFLINE.into());
+        }
+        let (mut send, mut recv) = dialled
+            .connection()
             .open_bi()
             .await
             .map_err(|e| format!("open stream: {e}"))?;
@@ -844,14 +897,14 @@ impl Node {
             _ => return Err(NOT_A_HOLDER.into()),
         }
         if reply != blind_reply(&db, id.as_bytes(), &own) {
-            return Err("wrong reply to the blind opening".into());
+            return Err(WRONG_BLIND_REPLY.into());
         }
         log(format!(
             "connected to {} for {} (blind opening)",
             id.fmt_short(),
             &db.to_hex()[..12]
         ));
-        self.spawn_session(db, id, tokio::io::join(recv, send), conn);
+        self.spawn_session(db, id, tokio::io::join(recv, send), dialled.keep());
         Ok(())
     }
 
@@ -892,7 +945,7 @@ impl Node {
         self.local_refusals
             .lock()
             .expect("local refusals")
-            .retain(|(e, _)| e != endpoint);
+            .forget(endpoint);
     }
 
     fn local_peer_addresses(&self) -> Vec<EndpointAddr> {
@@ -905,9 +958,11 @@ impl Node {
     }
 
     /// Tries a peer that mDNS found: one blind dial for each database here that has
-    /// no session with it and that it has not refused. A peer that holds a database
-    /// goes into the known peers as `local`; a refusal is kept until mDNS expires the
-    /// peer, so a database added later is still tried.
+    /// no session with it and that it has not refused lately. A peer that holds a
+    /// database goes into the known peers as `local`. A refusal, a wrong reply, or no
+    /// answer in time counts as "not a holder" for [`discovery::LOCAL_REFUSAL_LIFETIME`]
+    /// or until mDNS expires the peer: a busy holder can look like a stranger, and a
+    /// database added later is still tried.
     async fn try_local_peer(self: Arc<Self>, addr: EndpointAddr) {
         let databases = self.store().databases().unwrap_or_default();
         let own_endpoint = self.endpoint.id().to_string();
@@ -916,15 +971,16 @@ impl Node {
                 .local_refusals
                 .lock()
                 .expect("local refusals")
-                .contains(&(addr.id, db));
+                .is_refused(&addr.id, &db, Instant::now());
             if refused || self.is_retired(&db) || self.connected(&db, &addr.id) {
                 continue;
             }
             let dialled =
-                tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, self.dial_blind(db, addr.clone()))
-                    .await;
+                tokio::time::timeout(BLIND_DIAL_TIMEOUT, self.dial_blind(db, addr.clone()))
+                    .await
+                    .unwrap_or_else(|_| Err(NO_ANSWER.into()));
             match dialled {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     let mut known = self.known.lock().expect("known");
                     known.add(
                         &db,
@@ -936,25 +992,24 @@ impl Node {
                         log(format!("known peers: {e}"));
                     }
                 }
-                Ok(Err(e)) if e == NOT_A_HOLDER => {
-                    self.local_refusals
-                        .lock()
-                        .expect("local refusals")
-                        .insert((addr.id, db));
+                Err(e) if e == NOT_A_HOLDER || e == WRONG_BLIND_REPLY || e == NO_ANSWER => {
+                    self.local_refusals.lock().expect("local refusals").record(
+                        addr.id,
+                        db,
+                        Instant::now(),
+                    );
                 }
-                Ok(Err(e)) => log(format!("local peer {}: {e}", addr.id.fmt_short())),
-                Err(_) => {}
+                Err(e) if e == OFFLINE => {}
+                Err(e) => log(format!("local peer {}: {e}", addr.id.fmt_short())),
             }
         }
     }
 
     /// Serves a ledger connection: one session per stream, until it closes.
     async fn serve_connection(self: Arc<Self>, conn: Connection) {
-        if self.is_offline() {
-            conn.close(0u32.into(), b"offline");
+        if !self.track_connection(&conn) {
             return;
         }
-        self.track_connection(&conn);
         let peer = conn.remote_id();
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
@@ -1153,18 +1208,29 @@ impl Node {
     }
 
     /// The key that writes in the shared subspace of `db`: the device key, or for an
-    /// agent a key of its own (`agents/<db>/<name>.shared.key`) that never rotates.
-    /// A certificate covers only the owner's subspace, so the shared subspace has
-    /// none, and the rules of the database see this key itself as the writer.
+    /// agent a key of its own that never rotates. The agent's key file
+    /// (`agents/<origin>/<name>.shared.key`) belongs to the first database of the
+    /// succession chain ([`Node::origin`], else `db`), so a succession keeps the key.
+    /// A file of an older version under `agents/<db>/` moves there when the chain has
+    /// none yet. A certificate covers only the owner's subspace, so the shared
+    /// subspace has none, and the rules of the database see this key itself as the
+    /// writer.
     fn shared_key(&self, db: &Digest, agent: Option<&str>) -> Result<SecretKey, String> {
         let Some(name) = agent else {
             return Ok(SecretKey::from_seed(self.device.seed()));
         };
         check_agent_name(name)?;
-        let dir = self.home.join("agents").join(db.to_hex());
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let seed = load_or_create_key(&dir.join(format!("{name}.shared.key")))
-            .map_err(|e| e.to_string())?;
+        let _identity_guard = self.agent_identity.lock().expect("agent identity");
+        let origin = self.origin(db).unwrap_or(*db);
+        let file_name = format!("{name}.shared.key");
+        let origin_dir = self.home.join("agents").join(origin.to_hex());
+        std::fs::create_dir_all(&origin_dir).map_err(|e| e.to_string())?;
+        let key_path = origin_dir.join(&file_name);
+        let file_of_older_version = self.home.join("agents").join(db.to_hex()).join(&file_name);
+        if !key_path.exists() && file_of_older_version.exists() {
+            std::fs::rename(&file_of_older_version, &key_path).map_err(|e| e.to_string())?;
+        }
+        let seed = load_or_create_key(&key_path).map_err(|e| e.to_string())?;
         Ok(SecretKey::from_seed(seed))
     }
 
@@ -1518,12 +1584,6 @@ impl Node {
         }
         let genesis = self.store().genesis(&child).map_err(|e| e.to_string())?;
         let Some(genesis) = genesis else {
-            let known_of_child = self.known.lock().expect("known").for_db(&child);
-            for peer in known_of_child {
-                let _ =
-                    tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, self.dial(child, &peer.invite))
-                        .await;
-            }
             for (k, inv) in read_pairs(&peers_file) {
                 if k == child.to_hex()
                     && let Ok(i) = Invite::parse(&inv)
@@ -1531,6 +1591,21 @@ impl Node {
                     let _ = self.dial(child, &i).await;
                 }
             }
+            let known_of_child = self.known.lock().expect("known").for_db(&child);
+            let now = Instant::now();
+            let ready_to_dial: Vec<KnownPeer> = {
+                let backoff = self.known_peer_backoff.lock().expect("known peer backoff");
+                known_of_child
+                    .into_iter()
+                    .filter(|p| !backoff.is_waiting(&p.invite.endpoint, now))
+                    .collect()
+            };
+            let mut known_dials = tokio::task::JoinSet::new();
+            for peer in ready_to_dial {
+                let node = self.clone();
+                known_dials.spawn(async move { node.dial_known_peer(child, &peer).await });
+            }
+            while known_dials.join_next().await.is_some() {}
             return Ok(());
         };
         let Some(fwd) = forwards.iter().find(|f| f.forward.successor == child) else {
@@ -2613,6 +2688,73 @@ impl Node {
     }
 }
 
+/// The address of the endpoint that an invite names: its id, its relay and its
+/// direct addresses (those that do not parse are left out).
+fn endpoint_addr_of(invite: &Invite) -> Result<EndpointAddr, String> {
+    let id: EndpointId = invite
+        .endpoint
+        .parse()
+        .map_err(|e| format!("endpoint id: {e}"))?;
+    let mut addr = EndpointAddr::new(id);
+    if let Some(relay) = invite.relay.as_deref().and_then(|r| r.parse().ok()) {
+        addr = addr.with_relay_url(relay);
+    }
+    for a in &invite.addrs {
+        if let Ok(sa) = a.parse() {
+            addr = addr.with_ip_addr(sa);
+        }
+    }
+    Ok(addr)
+}
+
+/// A dialled connection that closes when it is dropped before [`Self::keep`]: a dial
+/// that fails or runs out of time leaves no connection open.
+struct ClosedUnlessKept(Option<Connection>);
+
+impl ClosedUnlessKept {
+    fn connection(&self) -> &Connection {
+        self.0.as_ref().expect("the connection is not kept yet")
+    }
+
+    fn keep(mut self) -> Connection {
+        self.0.take().expect("the connection is kept once")
+    }
+}
+
+impl Drop for ClosedUnlessKept {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.take() {
+            connection.close(0u32.into(), b"dial failed");
+        }
+    }
+}
+
+/// A protocol of the router that takes connections only while the node is online;
+/// `offline` closes its connections together with the ledger ones.
+struct OnlineOnly<P> {
+    node: Arc<Node>,
+    protocol: P,
+}
+
+impl<P> std::fmt::Debug for OnlineOnly<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnlineOnly")
+    }
+}
+
+impl<P: ProtocolHandler> ProtocolHandler for OnlineOnly<P> {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if !self.node.track_connection(&conn) {
+            return Ok(());
+        }
+        self.protocol.accept(conn).await
+    }
+
+    async fn shutdown(&self) {
+        self.protocol.shutdown().await;
+    }
+}
+
 /// The ledger protocol on the router.
 #[derive(Clone)]
 struct SyncProtocol(Arc<Node>);
@@ -2761,7 +2903,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         discovery,
         known: Mutex::new(KnownPeers::load(home.join("known"))),
         local_peers: Mutex::new(HashMap::new()),
-        local_refusals: Mutex::new(HashSet::new()),
+        local_refusals: Mutex::new(LocalRefusals::default()),
+        known_peer_backoff: Mutex::new(DialBackoff::default()),
         events: events_tx,
         fetching: Mutex::new(HashSet::new()),
         held,
@@ -2795,7 +2938,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Two protocols on one endpoint: the ledger, and values by hash for anyone.
     let router = Router::builder(node.endpoint.clone())
         .accept(ALPN, SyncProtocol(node.clone()))
-        .accept(iroh_blobs::ALPN, BlobsProtocol::new(&blobs, None))
+        .accept(
+            iroh_blobs::ALPN,
+            OnlineOnly {
+                node: node.clone(),
+                protocol: BlobsProtocol::new(&blobs, None),
+            },
+        )
         .spawn();
     log(format!(
         "ready — device {} · endpoint {} · {} database(s)",
@@ -2844,8 +2993,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // The local network (design 0005 §6): announce this endpoint with its direct
-    // addresses only, and try each endpoint found, once until mDNS expires it.
     if node.discovery.local {
         match MdnsAddressLookup::builder()
             .service_name(MDNS_SERVICE_NAME)
@@ -2888,7 +3035,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            n.exchange_peers();
+            n.exchange_peers_and_note_sessions();
         }
     });
 
@@ -2914,13 +3061,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let mut known_dials = tokio::task::JoinSet::new();
-            for (db, inv) in n.known_peers_to_dial() {
+            for (db, peer) in n.known_peers_to_dial() {
                 let n = n.clone();
                 known_dials.spawn(async move {
-                    let result = tokio::time::timeout(KNOWN_PEER_DIAL_TIMEOUT, n.dial(db, &inv))
-                        .await
-                        .unwrap_or_else(|_| Err("no answer".into()));
-                    (db, inv, result)
+                    let result = n.dial_known_peer(db, &peer).await;
+                    (db, peer.invite, result)
                 });
             }
             if last.len() > MAX_LOGGED_DIAL_ERRORS {

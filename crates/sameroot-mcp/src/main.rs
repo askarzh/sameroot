@@ -245,17 +245,27 @@ impl Ctx {
         } else {
             value.clone()
         };
+        self.check_writes_allowed()?;
         let plain = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         match &self.key {
             Some(k) => Ok((k.seal(&self.db(rpc)?, path, &plain), true)),
-            None if self.allow_plaintext => Ok((plain, false)),
-            None => Err(format!(
-                "no memory key at {}: values are encrypted before they enter the shared ledger. \
-                 Create one with `sameroot-mcp keygen` (or copy the owner's key there), or set \
-                 SAMEROOT_ALLOW_PLAINTEXT=1",
-                key_path().display()
-            )),
+            None => Ok((plain, false)),
         }
+    }
+
+    /// Refuses every write (a value or a deletion) when there is no memory key and
+    /// `SAMEROOT_ALLOW_PLAINTEXT=1` is not set: without a key a name would enter the
+    /// shared ledger in plain text.
+    fn check_writes_allowed(&self) -> Result<(), String> {
+        if self.key.is_some() || self.allow_plaintext {
+            return Ok(());
+        }
+        Err(format!(
+            "no memory key at {}: values are encrypted before they enter the shared ledger. \
+             Create one with `sameroot-mcp keygen` (or copy the owner's key there), or set \
+             SAMEROOT_ALLOW_PLAINTEXT=1",
+            key_path().display()
+        ))
     }
 
     /// Reads stored bytes found at `path`.
@@ -332,7 +342,10 @@ impl Ctx {
         Ok(None)
     }
 
-    /// The JSON for an entry. `name` is the name asked for, when known.
+    /// The JSON for an entry. `name` is the name asked for, when known. In the shared
+    /// subspace, `writer` is the agent name of the path and `signedByWriter` tells if
+    /// that key signed the entry: under any rule but `namespace-per-writer` another key
+    /// can write under the name.
     fn entry_json(&self, e: &Map, name: Option<&str>, with_value: bool, rpc: Rpc) -> Json {
         let path = e.text("path").unwrap_or("");
         let (writer, inner_path) =
@@ -350,6 +363,10 @@ impl Ctx {
         });
         if let Some(writer) = writer {
             j["writer"] = json!(writer);
+            j["signedByWriter"] = json!(
+                e.text("signer")
+                    .is_some_and(|signer| signer.eq_ignore_ascii_case(writer))
+            );
         }
         let mut shown = name.map(str::to_owned);
         if let Some(v) = e.bytes("value") {
@@ -573,6 +590,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
         }
         "memory_delete" => {
             let key = arg(args, "key")?;
+            ctx.check_writes_allowed()?;
             let path = match ctx.find(key, false, None, rpc)? {
                 Some(e) => e.text("path").unwrap_or(key).to_owned(),
                 None => format!("{}{}", ctx.namespace(None, rpc)?, ctx.stored_path(key)),
@@ -724,6 +742,8 @@ mod tests {
     struct Fake {
         store: RefCell<BTreeMap<String, Vec<u8>>>,
         shared_writes: RefCell<u32>,
+        deleted_paths: RefCell<Vec<String>>,
+        signer: RefCell<String>,
     }
 
     impl Fake {
@@ -731,6 +751,8 @@ mod tests {
             Fake {
                 store: RefCell::new(BTreeMap::new()),
                 shared_writes: RefCell::new(0),
+                deleted_paths: RefCell::new(Vec::new()),
+                signer: RefCell::new("aa".into()),
             }
         }
 
@@ -739,7 +761,7 @@ mod tests {
                 let mut e = Map::new();
                 e.insert("path", Value::Text(path.into()))
                     .insert("ts", Value::Uint(1))
-                    .insert("signer", Value::Text("aa".into()))
+                    .insert("signer", Value::Text(self.signer.borrow().clone()))
                     .insert("subspace", Value::Text("bb".into()))
                     .insert("id", Value::Text("cc".into()))
                     .insert("deleted", Value::Bool(false))
@@ -782,7 +804,9 @@ mod tests {
                     );
                 }
                 "del" => {
-                    self.store.borrow_mut().remove(req.text("path").unwrap());
+                    let path = req.text("path").unwrap();
+                    self.deleted_paths.borrow_mut().push(path.to_owned());
+                    self.store.borrow_mut().remove(path);
                 }
                 "status" => {
                     let mut db = Map::new();
@@ -841,6 +865,31 @@ mod tests {
         assert_eq!(got["key"], json!("notes/a"));
         assert_eq!(got["writer"], json!(AGENT_HEX));
         assert_eq!(got["nameHidden"], json!(true));
+    }
+
+    #[test]
+    fn an_entry_tells_if_the_writer_of_its_name_signed_it() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let c = shared_ctx(&[9; 32], None);
+        call(&c, &rpc, "memory_set", json!({ "key": "a", "value": 1 }));
+        *f.signer.borrow_mut() = AGENT_HEX.to_ascii_uppercase();
+        let own = call(&c, &rpc, "memory_get", json!({ "key": "a" }));
+        assert_eq!(own["signedByWriter"], json!(true));
+        *f.signer.borrow_mut() = OTHER_HEX.into();
+        let forged = call(&c, &rpc, "memory_get", json!({ "key": "a" }));
+        assert_eq!(forged["writer"], json!(AGENT_HEX));
+        assert_eq!(forged["signedByWriter"], json!(false));
+
+        let owner_subspace = ctx(Some(MemoryKey::from_bytes(&[9; 32]).unwrap()), true, false);
+        call(
+            &owner_subspace,
+            &rpc,
+            "memory_set",
+            json!({ "key": "b", "value": 2 }),
+        );
+        let plain = call(&owner_subspace, &rpc, "memory_get", json!({ "key": "b" }));
+        assert!(plain.get("signedByWriter").is_none());
     }
 
     #[test]
@@ -1203,6 +1252,31 @@ mod tests {
             (stored["encrypted"].clone(), stored["nameHidden"].clone()),
             (json!(false), json!(false))
         );
+    }
+
+    #[test]
+    fn without_a_key_deletions_are_refused_unless_plaintext_is_allowed() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let c = ctx(None, true, false);
+        let msg = json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                          "params": { "name": "memory_delete", "arguments": { "key": "secret-name" } } });
+        let r = handle(&msg, &c, &rpc).unwrap();
+        assert_eq!(r["result"]["isError"], json!(true));
+        let refusal = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(refusal.contains("SAMEROOT_ALLOW_PLAINTEXT=1"), "{refusal}");
+        assert!(
+            f.deleted_paths.borrow().is_empty(),
+            "nothing reached the ledger"
+        );
+        let plain = ctx(None, true, true);
+        call(
+            &plain,
+            &rpc,
+            "memory_delete",
+            json!({ "key": "secret-name" }),
+        );
+        assert_eq!(*f.deleted_paths.borrow(), vec!["secret-name".to_owned()]);
     }
 
     #[test]

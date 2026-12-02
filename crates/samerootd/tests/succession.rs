@@ -130,6 +130,43 @@ fn join_exact(node: &Daemon, from: &Daemon, db: &Digest) {
     node.join(invite);
 }
 
+fn agent_key(node: &Daemon, db: &Digest, agent: &str) -> String {
+    let mut m = request("agent.key");
+    m.insert("db", Value::Text(db.to_hex()))
+        .insert("exact", Value::Bool(true))
+        .insert("agent", Value::Text(agent.into()));
+    node.call(m).text("key").unwrap().to_owned()
+}
+
+#[test]
+fn an_agents_shared_key_stays_the_same_across_a_succession() {
+    let owner = SecretKey::from_seed([0x83; 32]);
+    let mut a = Daemon::new();
+    a.start();
+    let g = database(&owner, 1 << 20);
+    let parent = g.id();
+    add_db(&a, &g, &delegate(&owner, parent, a.device()));
+    a.put("notes/keep", b"carried over");
+    let before = agent_key(&a, &parent, "scribe");
+    let child = succeed(&a, &owner, &parent);
+    assert_eq!(agent_key(&a, &child, "scribe"), before);
+
+    let older_seed = [0x42u8; 32];
+    let older_dir = a.home.join("agents").join(child.to_hex());
+    std::fs::create_dir_all(&older_dir).unwrap();
+    std::fs::write(older_dir.join("archivist.shared.key"), older_seed).unwrap();
+    let older_key = SecretKey::from_seed(older_seed).public().to_hex();
+    assert_eq!(agent_key(&a, &child, "archivist"), older_key);
+    assert!(
+        a.home
+            .join("agents")
+            .join(parent.to_hex())
+            .join("archivist.shared.key")
+            .exists()
+    );
+    assert_eq!(agent_key(&a, &parent, "archivist"), older_key);
+}
+
 fn install(node: &Daemon, cert: &SignedCert) {
     let mut m = request("cert.add");
     m.insert("cert", Value::Bytes(cert.encode()));

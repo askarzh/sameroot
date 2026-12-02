@@ -348,3 +348,64 @@ async fn peers_that_come_too_often_end_the_session() {
         .unwrap();
     assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_never_says_hello_is_dropped_in_time() {
+    let w = world();
+    let r = replica(&w);
+    let (x, silent_peer) = tokio::io::duplex(1 << 20);
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let started = tokio::time::Instant::now();
+    let session_task = tokio::spawn(run_with_exchange(
+        x,
+        r.store.clone(),
+        r.values.clone(),
+        w.genesis.id(),
+        events_tx,
+        ready_tx,
+        accepting("local"),
+    ));
+    let session = ready_rx.await.unwrap();
+    for _ in 0..1000 {
+        session.offer_peers(vec![peer_c()]);
+    }
+    let result = tokio::time::timeout(
+        sameroot_sync::HELLO_TIMEOUT + Duration::from_secs(5),
+        session_task,
+    )
+    .await
+    .expect("the session still waits for hello")
+    .unwrap();
+    assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+    assert!(started.elapsed() >= sameroot_sync::HELLO_TIMEOUT);
+    assert!(!session.is_open());
+    drop(silent_peer);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_beyond_the_sent_part_of_a_list_sends_nothing() {
+    let w = world();
+    let (a, b) = (replica(&w), replica(&w));
+    let (side_a, mut side_b) =
+        connect_pair(&a, &b, w.genesis.id(), accepting("a"), accepting("b")).await;
+    let list_with_tail = |tail: &str| -> Vec<OfferedPeer> {
+        (0..MAX_OFFERED_PEERS + 8)
+            .map(|i| OfferedPeer {
+                endpoint: [i as u8; 32],
+                contact: Value::Text(if i < MAX_OFFERED_PEERS {
+                    "head".into()
+                } else {
+                    tail.into()
+                }),
+            })
+            .collect()
+    };
+    side_a.session.offer_peers(list_with_tail("first"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    side_a.session.offer_peers(list_with_tail("second"));
+    tokio::time::sleep(sameroot_sync::PEERS_INTERVAL + Duration::from_secs(3)).await;
+    let received = offered_peers_in(&mut side_b.events);
+    assert_eq!(received.len(), 1, "{received:?}");
+    assert_eq!(received[0].len(), MAX_OFFERED_PEERS);
+}

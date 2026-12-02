@@ -465,7 +465,16 @@ pub mod presets {
             return None;
         };
         match args.as_slice() {
-            [root, Value::Array(writers)] if *root == var("chainRoot") => Some(writers.len()),
+            [root, Value::Array(writers)] if *root == var("chainRoot") => {
+                let keys: Option<std::collections::BTreeSet<&[u8]>> = writers
+                    .iter()
+                    .map(|item| match item {
+                        Value::Bytes(key) if key.len() == 32 => Some(key.as_slice()),
+                        _ => None,
+                    })
+                    .collect();
+                keys.map(|distinct_keys| distinct_keys.len())
+            }
             _ => None,
         }
     }
@@ -516,6 +525,29 @@ mod tests {
             "namespace-per-writer · put-only"
         );
         assert_eq!(describe(&always()), "custom");
+    }
+
+    #[test]
+    fn an_allowlist_counts_only_distinct_32_byte_keys() {
+        let disguised = parse(r#"{"in": [{"var": ["chainRoot"]}, [{"var": ["chainRoot"]}]]}"#);
+        assert_eq!(describe(&disguised), "custom");
+        let mut chain_root = Map::new();
+        chain_root.insert("var", Value::Array(vec![Value::Text("chainRoot".into())]));
+        let mut short_key_list = Map::new();
+        short_key_list.insert(
+            "in",
+            Value::Array(vec![
+                Value::Map(chain_root),
+                Value::Array(vec![Value::Bytes(vec![1; 31])]),
+            ]),
+        );
+        assert_eq!(describe(&Value::Map(short_key_list)), "custom");
+        let key = PublicKey([4; 32]);
+        assert_eq!(describe(&allowlist(&[key, key])), "writers (1)");
+        assert_eq!(
+            describe(&shared_allowlist(&[key, key])),
+            "shared-writers (1)"
+        );
     }
 
     fn parse(json: &str) -> Value {
