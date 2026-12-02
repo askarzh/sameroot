@@ -8,7 +8,8 @@
 //! 1. `hello` both ways: protocol version, a nonce, the database, whether the sender
 //!    still needs the genesis, and its clock. Two optional keys serve the exchange of
 //!    peers (design 0005 §5): `px` (the sender reads `peers`) and `me` (how to reach
-//!    the sender, opaque to this crate).
+//!    the sender, opaque to this crate). A session that gets no `hello` within
+//!    [`HELLO_TIMEOUT`] ends with an error.
 //! 2. `root` both ways: the ledger root and record count; again when the root
 //!    changes, at most once per second.
 //! 3. A side whose root differs from the peer's **pulls**: `getNodes` by nibble path
@@ -89,6 +90,8 @@ pub const MAX_OFFERED_PEERS: usize = 32;
 pub const PEERS_INTERVAL: Duration = Duration::from_secs(10);
 /// Largest encoded contact (`me`) that is accepted; a larger one counts as none.
 pub const MAX_CONTACT_BYTES: usize = 1024;
+/// How long a session waits for the peer's `hello` before it ends with an error.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a session tells its peer about the exchange of peers (design 0005 §5).
 #[derive(Clone, Debug, Default)]
@@ -128,21 +131,20 @@ struct PeerOffer {
 }
 
 impl PeerOffer {
-    /// The `peers` message to send now: a changed, non-empty list, at most once per
-    /// [`PEERS_INTERVAL`].
+    /// The `peers` message to send now: a changed, non-empty list of at most
+    /// [`MAX_OFFERED_PEERS`] items, at most once per [`PEERS_INTERVAL`].
     fn due(&mut self) -> Option<Value> {
-        let pending = self.pending.as_ref()?;
-        if pending.is_empty() || self.sent.as_ref() == Some(pending) {
-            self.pending = None;
+        let mut peers = self.pending.take()?;
+        peers.truncate(MAX_OFFERED_PEERS);
+        if peers.is_empty() || self.sent.as_ref() == Some(&peers) {
             return None;
         }
         if self.sent_at.is_some_and(|at| at.elapsed() < PEERS_INTERVAL) {
+            self.pending = Some(peers);
             return None;
         }
-        let peers = self.pending.take()?;
         let list = peers
             .iter()
-            .take(MAX_OFFERED_PEERS)
             .map(|peer| {
                 let mut item = Map::new();
                 item.insert("id", Value::Bytes(peer.endpoint.to_vec()))
@@ -300,8 +302,11 @@ pub enum Event {
 enum Control {
     Resync,
     Push(Vec<Digest>),
-    OfferPeers(Vec<OfferedPeer>),
 }
+
+/// The newest list of peers that the node offers through a session. A newer list
+/// replaces it, so offers never pile up.
+type LatestOffer = Arc<Mutex<Option<Vec<OfferedPeer>>>>;
 
 /// Handle to a running session.
 #[derive(Clone)]
@@ -309,6 +314,7 @@ pub struct Session {
     alive: Arc<AtomicBool>,
     control: mpsc::UnboundedSender<Control>,
     peer_contact: Arc<Mutex<Option<Value>>>,
+    latest_offer: LatestOffer,
 }
 
 impl Session {
@@ -331,7 +337,11 @@ impl Session {
     /// Offers these holders to the peer. The newest list replaces an older one that
     /// is not sent yet; it goes out only if the peer said `px`.
     pub fn offer_peers(&self, peers: Vec<OfferedPeer>) -> bool {
-        self.is_open() && self.control.send(Control::OfferPeers(peers)).is_ok()
+        if !self.is_open() {
+            return false;
+        }
+        *self.latest_offer.lock().expect("latest offer") = Some(peers);
+        true
     }
 
     /// What the peer said in `me`, once its `hello` for this database arrived.
@@ -933,10 +943,12 @@ where
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
     let alive = Arc::new(AtomicBool::new(true));
     let peer_contact = Arc::new(Mutex::new(None));
+    let latest_offer = LatestOffer::default();
     let _ = ready.send(Session {
         alive: alive.clone(),
         control: control_tx,
         peer_contact: peer_contact.clone(),
+        latest_offer: latest_offer.clone(),
     });
 
     // The writer runs until told to stop, so retained Session handles can't keep it
@@ -986,6 +998,7 @@ where
         &mut control_rx,
         &exchange,
         &peer_contact,
+        &latest_offer,
     )
     .await;
     drop(outbox);
@@ -1016,6 +1029,7 @@ async fn session<V: Values>(
     control_rx: &mut mpsc::UnboundedReceiver<Control>,
     exchange: &Exchange,
     peer_contact: &Mutex<Option<Value>>,
+    latest_offer: &LatestOffer,
 ) -> Result<()> {
     let send = |v: Value| outbox.send(&v);
     let mut nonce = [0u8; 16];
@@ -1055,9 +1069,9 @@ async fn session<V: Values>(
     }
     send(Value::Map(hello))?;
 
-    let first = in_rx
-        .recv()
+    let first = tokio::time::timeout(HELLO_TIMEOUT, in_rx.recv())
         .await
+        .map_err(|_| protocol("no hello in time"))?
         .ok_or_else(|| protocol("closed before hello"))??;
     let Value::Map(peer) = first else {
         return Err(protocol("hello"));
@@ -1142,10 +1156,6 @@ async fn session<V: Values>(
                 None => return Ok(()),
             },
             Some(c) = control_rx.recv() => {
-                if let Control::OfferPeers(peers) = c {
-                    offer.pending = Some(peers);
-                    continue;
-                }
                 if !ready_to_sync {
                     continue;
                 }
@@ -1161,6 +1171,9 @@ async fn session<V: Values>(
             }
             _ = tick.tick() => {
                 ticks += 1;
+                if let Some(peers) = latest_offer.lock().expect("latest offer").take() {
+                    offer.pending = Some(peers);
+                }
                 if peer_accepts_peers && exchanges_peers && let Some(m) = offer.due() {
                     send(m)?;
                 }

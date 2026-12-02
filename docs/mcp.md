@@ -52,13 +52,25 @@ used with `SAMEROOT_SUBSPACE=shared`:
 - Each agent writes under `agents/<its key>/`, and the rule `namespace-per-writer` lets
   it write nowhere else. Every node enforces that.
 - The key is the agent's own key in the shared subspace
-  (`agents/<db>/<name>.shared.key` in the node's home). It has no certificate, because
-  a certificate covers only the owner's subspace, and it does not rotate.
-  `memory_status` shows it under `writes`.
+  (`agents/<origin>/<name>.shared.key` in the node's home). `<origin>` is the first
+  database of the succession chain, so a succession keeps the key and the name. A key
+  file of an older version under `agents/<db>/` moves there. The key has no
+  certificate, because a certificate covers only the owner's subspace, and it does not
+  rotate. `memory_status` shows it under `writes`.
 - `memory_get` and `memory_provenance` take `writer` (a key in hex) to read another
   agent's key; `memory_list` takes `writer`, or `writer: "all"` for every agent's keys,
   each with its `writer`.
 - Names stay hidden and values sealed, inside the agent's prefix.
+
+`writer` is the name in the path, not a proof of who wrote:
+
+- Only the rule `namespace-per-writer` binds the name: there a key writes only under
+  its own name. Under `public-shared` and `shared-writers`, any key that may write can
+  write under the name of another agent.
+- Each entry in the shared subspace has `signedByWriter`. It is `false` when another
+  key signed the entry.
+- A local client of the node's socket can choose any agent name. The socket belongs to
+  the user (mode 0600), so this gives no access to a stranger.
 
 ```bash
 claude mcp add --scope user team -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
@@ -87,7 +99,8 @@ the memory seals what it stores (`crates/sameroot-seal`).
 - **Reading:** a sealed value opens with the key. Without it, `memory_get` reports
   `{"sealed": true, "readable": false}`, and the CLI shows `[sealed · key … · N bytes]`.
   Values written before encryption still read as plaintext.
-- **Writing without a key** is refused unless `SAMEROOT_ALLOW_PLAINTEXT=1`.
+- **Writing or deleting without a key** is refused unless `SAMEROOT_ALLOW_PLAINTEXT=1`:
+  a deletion without a key would put the name in plain text into the ledger.
 - **Hidden names:** a key such as `notes/topic` is stored at `~/<t1>/<t2>`. Each token
   is a keyed BLAKE3 MAC of the component and the tokens before it (128 bits, base32,
   under a subkey of the memory key). The real name travels inside the sealed value

@@ -40,6 +40,38 @@ fn set_offline(node: &Daemon, on: bool) -> Map {
     node.call(m)
 }
 
+fn blob_connection_closes_as_offline(invite: &str) -> bool {
+    let invite = sameroot_rpc::Invite::parse(invite).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut addr = iroh::EndpointAddr::new(invite.endpoint.parse().unwrap());
+        for direct in &invite.addrs {
+            addr = addr.with_ip_addr(direct.parse().unwrap());
+        }
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await
+            .unwrap();
+        let connection = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            endpoint.connect(addr, iroh_blobs::ALPN),
+        )
+        .await
+        .expect("no answer to the blob protocol")
+        .unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(10), connection.closed())
+            .await
+            .expect("the blob connection stays open while offline");
+        endpoint.close().await;
+        matches!(
+            closed,
+            iroh::endpoint::ConnectionError::ApplicationClosed(close)
+                if close.reason.as_ref() == b"offline"
+        )
+    })
+}
+
 #[test]
 fn an_offline_node_keeps_its_writes_and_converges_when_it_comes_back() {
     let owner = SecretKey::from_seed([0x81; 32]);
@@ -69,6 +101,7 @@ fn an_offline_node_keeps_its_writes_and_converges_when_it_comes_back() {
         || peer_sessions(&a, &db) == 0 && peer_sessions(&b, &db) == 0,
         &[&a, &b],
     );
+    assert!(blob_connection_closes_as_offline(&b.invite(&db)));
     a.put("notes/from-a", b"written while B was offline");
     b.put("notes/from-b", b"written offline");
     let (writer_a, writer_b) = (owner.public(), b.device());

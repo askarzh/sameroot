@@ -24,7 +24,9 @@ node:
   status                          node, databases, peers, state hashes
   put <path> <value> [--shared]   write (signed by this node's device key);
                                   --shared: in the shared subspace
-  get <path> [--subspace <hex>]   read the current value
+  get <path> [--subspace <hex>|--shared]
+                                  read the current value (--shared: in the shared
+                                  subspace)
   del <path> [--shared]           delete (a signed tombstone)
   negate <entry-id>               negate one entry (it stays in the ledger, loses its effect)
   list [prefix] [--all|--shared]  list current values in this node's subspace
@@ -52,6 +54,7 @@ node:
                                   node's device, or by the owner key with --owner.
                                   Without --yes it only shows the plan.
 options: --db <id-prefix>  (needed when the node holds several databases)
+         --shared works only with put, get, del and list
 
 owner (the owner key stays out of the node):
   owner init                      create the owner key
@@ -70,6 +73,7 @@ owner (the owner key stays out of the node):
                                     namespace-per-writer: anyone, in the shared
                                       subspace under agents/<own key hex>/
                                   --put-only refuses deletions and negations.
+                                  Other arguments and --option=value are refused.
   owner delegate <db> <device> [--days N] [--name X]
                                   print a certificate for another device
   owner succeed [--days N] [--yes]
@@ -260,6 +264,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         None => false,
     };
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    if shared && !matches!(a.first().copied(), Some("put" | "get" | "del" | "list")) {
+        return Err("--shared works only with put, get, del and list".into());
+    }
     match a.as_slice() {
         ["status"] => {
             let r = rpc(request("status"))?;
@@ -362,8 +369,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
         ["get", path, rest @ ..] => {
             let mut m = with_db(request("get"));
             m.insert("path", Value::Text((*path).into()));
-            if let ["--subspace", s] = rest {
-                m.insert("subspace", Value::Text((*s).into()));
+            match (rest, shared) {
+                ([], false) => {}
+                ([], true) => {
+                    m.insert("subspace", Value::Text("shared".into()));
+                }
+                (["--subspace", s], false) => {
+                    m.insert("subspace", Value::Text((*s).into()));
+                }
+                _ => return Err("usage: sameroot get <path> [--subspace <hex>|--shared]".into()),
             }
             match rpc(m)?.get("entry") {
                 Some(Value::Map(e)) => print_entry(e),
@@ -830,30 +844,20 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 path.display()
             );
         }
-        ["owner", "create-db", name, ..] => {
+        ["owner", "create-db", name, options @ ..] => {
+            if name.starts_with('-') {
+                return Err(format!(
+                    "owner create-db: the database name comes first and cannot start \
+                     with -, not {name}"
+                ));
+            }
             let name = name.to_string();
-            let max_value = flag(&mut args, "--max-value")
-                .map(|d| d.parse::<u64>())
-                .transpose()
-                .map_err(|_| "--max-value must be a number of bytes")?;
-            let access_name = flag(&mut args, "--access").unwrap_or("own-subspace".into());
-            let writers = flag(&mut args, "--writers")
-                .map(|list| parse_writers(&list))
-                .transpose()?
-                .unwrap_or_default();
-            let put_only = args.iter().any(|a| a == "--put-only");
-            let access = access_program(&access_name, &writers, put_only)?;
-            let rule = match flag(&mut args, "--resolution") {
-                Some(name) => Rule::from_name(&name)
-                    .ok_or("--resolution must be lww, earliest or collection")?,
-                None => Rule::Lww,
-            };
-            let negate = match flag(&mut args, "--negate") {
-                Some(name) => {
-                    NegateRight::from_name(&name).ok_or("--negate must be author, owner or both")?
-                }
-                None => NegateRight::Author,
-            };
+            let CreateDbOptions {
+                max_value,
+                access,
+                rule,
+                negate,
+            } = create_db_options(options)?;
             let owner = owner_key()?;
             let status = rpc(request("status"))?;
             let device = PublicKey::from_hex(
@@ -922,13 +926,105 @@ fn main() -> ExitCode {
     }
 }
 
-/// The keys of `--writers`: a comma list of public keys in hex.
+/// The keys of `--writers`: a comma list of distinct public keys in hex.
 fn parse_writers(list: &str) -> Result<Vec<PublicKey>, String> {
-    list.split(',')
+    let keys = list
+        .split(',')
         .map(str::trim)
         .filter(|k| !k.is_empty())
         .map(|k| PublicKey::from_hex(k).ok_or_else(|| format!("--writers: bad key {k}")))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut seen = std::collections::HashSet::new();
+    if let Some(repeated) = keys.iter().find(|k| !seen.insert(k.0)) {
+        return Err(format!(
+            "--writers: key {} is given twice",
+            repeated.to_hex()
+        ));
+    }
+    Ok(keys)
+}
+
+/// The options of `owner create-db` that take a value.
+const CREATE_DB_VALUE_OPTIONS: [&str; 5] = [
+    "--max-value",
+    "--access",
+    "--writers",
+    "--resolution",
+    "--negate",
+];
+
+/// What the options of `owner create-db` choose.
+struct CreateDbOptions {
+    max_value: Option<u64>,
+    access: Value,
+    rule: Rule,
+    negate: NegateRight,
+}
+
+/// Reads the arguments of `owner create-db` after the name. Each one must be an
+/// option of [`CREATE_DB_VALUE_OPTIONS`] with its value, or `--put-only`, at most
+/// once: an unknown argument, `--option=value`, or an option with no value is an
+/// error, so that a typo cannot make a database with other rules.
+fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
+    let mut values: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut put_only = false;
+    let mut remaining = args.iter().copied();
+    while let Some(arg) = remaining.next() {
+        if arg == "--put-only" {
+            if put_only {
+                return Err("owner create-db: --put-only is given twice".into());
+            }
+            put_only = true;
+            continue;
+        }
+        if let Some((option, _)) = arg.split_once('=')
+            && option.starts_with("--")
+        {
+            return Err(format!(
+                "owner create-db: write {option} VALUE, not {option}=VALUE"
+            ));
+        }
+        if !CREATE_DB_VALUE_OPTIONS.contains(&arg) {
+            return Err(format!("owner create-db: unknown argument {arg}"));
+        }
+        let value = remaining
+            .next()
+            .filter(|value| !value.starts_with("--"))
+            .ok_or_else(|| format!("owner create-db: {arg} needs a value"))?;
+        if values.insert(arg, value).is_some() {
+            return Err(format!("owner create-db: {arg} is given twice"));
+        }
+    }
+    let max_value = values
+        .get("--max-value")
+        .map(|bytes| bytes.parse::<u64>())
+        .transpose()
+        .map_err(|_| "--max-value must be a number of bytes")?;
+    let writers = values
+        .get("--writers")
+        .map(|list| parse_writers(list))
+        .transpose()?
+        .unwrap_or_default();
+    let access_name = values.get("--access").copied().unwrap_or("own-subspace");
+    let access = access_program(access_name, &writers, put_only)?;
+    let rule = match values.get("--resolution") {
+        Some(name) => {
+            Rule::from_name(name).ok_or("--resolution must be lww, earliest or collection")?
+        }
+        None => Rule::Lww,
+    };
+    let negate = match values.get("--negate") {
+        Some(name) => {
+            NegateRight::from_name(name).ok_or("--negate must be author, owner or both")?
+        }
+        None => NegateRight::Author,
+    };
+    Ok(CreateDbOptions {
+        max_value,
+        access,
+        rule,
+        negate,
+    })
 }
 
 /// The `access` program of `--access`, with `--writers` for the two allowlists and
@@ -996,6 +1092,60 @@ mod tests {
         assert!(access_program("anyone", &[], false).is_err());
         assert!(parse_writers("zz").is_err());
         assert_eq!(parse_writers(&"ab".repeat(32)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_db_takes_only_known_options_with_values() {
+        let key = "ab".repeat(32);
+        let options = create_db_options(&[
+            "--access",
+            "shared-writers",
+            "--writers",
+            &key,
+            "--put-only",
+            "--max-value",
+            "100",
+            "--resolution",
+            "earliest",
+            "--negate",
+            "both",
+        ])
+        .unwrap();
+        assert_eq!(options.max_value, Some(100));
+        assert_eq!(describe(&options.access), "shared-writers (1) · put-only");
+        assert_eq!(options.rule.name(), "earliest");
+        assert_eq!(options.negate.name(), "both");
+        let defaults = create_db_options(&[]).unwrap();
+        assert_eq!(describe(&defaults.access), "own-subspace");
+        assert_eq!(defaults.max_value, None);
+
+        for refused in [
+            &["--acess", "owner-only"][..],
+            &["--access=owner-only"],
+            &["--access"],
+            &["--access", "--put-only"],
+            &["--put-only", "--put-only"],
+            &["--access", "owner-only", "--access", "owner-only"],
+            &["extra"],
+            &["--max-value", "lots"],
+        ] {
+            assert!(create_db_options(refused).is_err(), "{refused:?}");
+        }
+        let twice = format!("{key},{key}");
+        assert!(create_db_options(&["--access", "writers", "--writers", &twice]).is_err());
+    }
+
+    #[test]
+    fn misplaced_arguments_are_refused_before_the_node_is_asked() {
+        let run_words = |words: &[&str]| run(words.iter().map(|w| w.to_string()).collect());
+        let refusal = run_words(&["owner", "create-db", "--access", "owner-only"]).unwrap_err();
+        assert!(refusal.contains("cannot start with -"), "{refusal}");
+        for command in [&["negate", "abc", "--shared"][..], &["certs", "--shared"]] {
+            let refusal = run_words(command).unwrap_err();
+            assert!(refusal.contains("--shared works only"), "{refusal}");
+        }
+        let refusal = run_words(&["get", "notes/a", "--shared", "--subspace", "ab"]).unwrap_err();
+        assert!(refusal.starts_with("usage: sameroot get"), "{refusal}");
     }
 
     #[test]

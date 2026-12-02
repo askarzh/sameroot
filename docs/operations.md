@@ -75,7 +75,9 @@ A node learns its first peer from the invite that it joined with. After that, no
 sync a database tell each other the other holders, and each node keeps them in the file
 `known` of its home (design 0005 §5). Thus nodes that joined through one node also sync
 with each other, and they continue when that node is offline. A node dials known peers
-while a database has fewer than 8 sessions.
+while a database has fewer than 8 sessions. A known peer whose dial fails waits 5
+minutes before the next dial, then 10, and so on up to 1 hour, so that the other known
+peers get their turn. A dial that succeeds ends the wait.
 
 ```bash
 sameroot status        # a line "known: invite 1, exchange 2" under each database
@@ -93,15 +95,18 @@ With `local`, two machines in one network that hold the same database find each 
 with no invite, no relay and no internet (design 0005 §6). The node announces its
 endpoint id and its local addresses under the mDNS name `_sameroot._udp.local`. It
 dials each node that it finds with a blind opening: a node that does not hold the
-database never learns its id. Many container, virtual-machine and office networks do
-not pass multicast; there `local` finds nothing.
+database never learns its id. A node that refuses the opening, gives a wrong reply, or
+does not answer in 15 s is tried again for that database after 10 minutes. A known peer
+from the local network is also dialled again with the blind opening. Many container,
+virtual-machine and office networks do not pass multicast; there `local` finds nothing.
 
 ### Working offline
 
-`sameroot offline on` closes every peer connection of a running node, refuses new ones
-and stops dialling. The node keeps working: local writes and reads go on, and agents
-keep their memory. `sameroot offline off` reconnects; the node and its peers compare
-trees and converge to one state, with each write that either side made meanwhile.
+`sameroot offline on` closes every peer connection of a running node (the ledger and the
+values), refuses new ones and stops dialling. The node keeps working: local writes and
+reads go on, and agents keep their memory. `sameroot offline off` reconnects; the node
+and its peers compare trees and converge to one state, with each write that either side
+made meanwhile.
 `status` shows an `offline` line while it is on. A restart of the node turns it off.
 
 ## More devices
@@ -144,11 +149,15 @@ sameroot owner create-db team --access namespace-per-writer --resolution collect
 - `--resolution`: `lww` (the newest write of a key wins, the default), `earliest` (the
   first one wins), or `collection` (every put of a key stays).
 - `--negate`: who may negate an entry: `author` (default), `owner` or `both`.
+- Each option comes once, as `--option VALUE`. An unknown option, the form
+  `--option=VALUE`, an option with no value, and a key that `--writers` lists twice are
+  errors, so a typo cannot create a database with other rules.
 
 To write in the shared subspace, use `--shared`: `sameroot put --shared <path> <value>`,
-`del --shared`, `list --shared`. A shared write is signed by the device key with no
-certificate, so the rules see the device itself as the writer: `--writers` lists device
-keys (the `device` line of `sameroot status`). An agent writes there with a key of its
+`del --shared`, `list --shared`, `get --shared`. Other commands refuse `--shared`. A
+shared write is signed by the device key with no certificate, so the rules see the
+device itself as the writer: `--writers` lists device keys (the `device` line of
+`sameroot status`). An agent writes there with a key of its
 own: `put --shared` with an agent name through the node, or the MCP memory with
 `SAMEROOT_SUBSPACE=shared` (see [mcp.md](mcp.md#the-shared-subspace)).
 
