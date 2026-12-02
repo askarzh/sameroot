@@ -87,7 +87,9 @@ time, not by the claimed one.
 
 Ed25519 signatures (strict verification), BLAKE3 with domain separation for ids and
 trees, canonical CBOR. Sealed values use XChaCha20-Poly1305 with associated data binding
-the succession chain's origin and the path. Hidden names are keyed BLAKE3 MACs. The
-transport is iroh (QUIC, TLS 1.3).
+the succession chain's origin, the subspace and the path (version 2). Values of version
+1, which have no subspace in the associated data, still open. Hidden names are keyed
+BLAKE3 MACs. In the shared subspace the writer's key goes into each MAC, so equal names
+of two writers give unrelated tokens. The transport is iroh (QUIC, TLS 1.3).
 
 Report security problems as described in [SECURITY.md](../SECURITY.md).

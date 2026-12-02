@@ -60,7 +60,9 @@ used with `SAMEROOT_SUBSPACE=shared`:
 - `memory_get` and `memory_provenance` take `writer` (a key in hex) to read another
   agent's key; `memory_list` takes `writer`, or `writer: "all"` for every agent's keys,
   each with its `writer`.
-- Names stay hidden and values sealed, inside the agent's prefix.
+- Names stay hidden and values sealed, inside the agent's prefix. The tokens of a
+  name in the shared subspace depend on the writer's key too (see Encryption), so two
+  agents that use the same name get unrelated tokens.
 
 `writer` is the name in the path, not a proof of who wrote:
 
@@ -93,9 +95,22 @@ the memory seals what it stores (`crates/sameroot-seal`).
   prints its id.
 - **Cipher:** XChaCha20-Poly1305 with a random 24-byte nonce per value. Equal values
   give unrelated ciphertexts, so their hashes reveal nothing.
-- **Format:** `"SRS1" ‖ key id (8) ‖ nonce (24) ‖ ciphertext and tag`. The
-  associated data binds a value to its database and key name: copied elsewhere, it
-  doesn't open.
+- **Format (version 2):** `"SRS2" ‖ key id (8) ‖ nonce (24) ‖ ciphertext and tag`.
+  The associated data is `"sameroot sealed value 2" ‖ 0x00 ‖ origin (32) ‖ subspace
+  tag ‖ stored path`. The subspace tag is `0x00` for the shared subspace and
+  `0x01 ‖ key (32)` for the subspace of a key.
+- **Bound to the subspace:** the memory seals for the subspace that the write goes to:
+  `shared` with `SAMEROOT_SUBSPACE=shared`, otherwise the subspace that the node writes
+  in (`writesAs` in its `status`). It opens a value with the subspace of its entry. A
+  sealed value copied to the same path in another subspace of the chain doesn't open,
+  so nobody can make a value look as if its writer put it there. If the node reports
+  another subspace for a write than the memory sealed for (for example, a certificate
+  was added since), the memory seals the value again and writes it again.
+- **Version 1:** values written before version 2 start with `"SRS1"`, and their
+  associated data has no subspace. They still open, with the origin and the path only.
+  The memory writes version 2 only.
+- **A new owner key** (a later step of succession) changes the owner's subspace. Such
+  a succession must seal the carried values again, as a new memory key does.
 - **Reading:** a sealed value opens with the key. Without it, `memory_get` reports
   `{"sealed": true, "readable": false}`, and the CLI shows `[sealed · key … · N bytes]`.
   Values written before encryption still read as plaintext.
@@ -108,8 +123,14 @@ the memory seals what it stores (`crates/sameroot-seal`).
   every device with the key, so `memory_get` and prefix listings (whole components:
   `notes/`) work as before. Keys written before names were hidden are still found
   under their plain names.
-- **Not hidden:** signers, times, value sizes, the depth of a key, and which keys
-  share a parent (they share a token prefix). Key rotation is a next step.
+- **Hidden names for each writer:** in the shared subspace, each token is a MAC under
+  a second subkey, with the writer's key (the key in `agents/<writer>/`) as the first
+  input. Two agents that write the same name get unrelated tokens, so a reader of the
+  ledger can't see that they used the same name. A reader with the memory key finds
+  the name of another agent with `writer`. Names in the owner's subspace keep their
+  tokens.
+- **Not hidden:** signers, times, value sizes, the depth of a key, and which keys of
+  one writer share a parent (they share a token prefix). Key rotation is a next step.
 
 ## Registering
 

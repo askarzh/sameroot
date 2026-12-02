@@ -17,6 +17,8 @@ Rules:
 
 Files: `core.json` (format 1 as of design 0003) and `0004.json` (the design 0004
 additions: work, voids with keep lists, key voids, forwards, the genesis succession
-fields, the reference index and the ledger commitment), and `seal.json` (the
-application-level sealed values and hidden names of `sameroot-seal`: memory written
-today must stay readable).
+fields, the reference index and the ledger commitment), `seal.json` (the
+application-level sealed values of version 1 and hidden names of `sameroot-seal`:
+memory written today must stay readable), and `seal-v2.json` (sealed values of
+version 2, which bind the subspace, made with a fixed nonce, and hidden names for one
+writer).
