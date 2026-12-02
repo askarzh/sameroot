@@ -31,9 +31,17 @@ visible**: who wrote, when, how much, and which certificates exist.
   the next owner (`nextOwner`), publish a successor. There is no recovery from a lost
   owner key yet.
 - **Device and agent keys** sign writes. A leaked one is voided with `sameroot void
-  <cert> --keep-before <time>`. Its entries that this node saw before that time keep
-  counting, and the later ones stop. The time a node first saw a record is its own
-  clock, which the thief doesn't control (design 0004 §5).
+  <cert> --keep-before <time>`. The node that writes the void fixes the list of entries
+  that keep counting: those it saw before that time, by its own clock, which the thief
+  doesn't control. The list travels inside the signed void, so every replica applies
+  the same list, whatever its own clock says, and the later entries stop counting on
+  every node (design 0004 §5).
+- **Shared agent keys** (`SAMEROOT_SUBSPACE=shared`): an agent's key in the shared
+  subspace has no certificate, because a certificate covers only the owner's
+  subspace, and it does not rotate. The format can void a bare key (design 0004), but
+  `sameroot void` takes only a certificate yet, so a leaked shared agent key cannot be
+  revoked from the command line. Use the shared subspace only for databases whose
+  rules accept that.
 - **Memory key** (agent memory): one symmetric key per memory, shared by the owner's
   devices. Whoever has it reads everything in the memory. There are no per-agent read
   scopes yet. Revoking a writer doesn't take back what it could read: a leaked memory
