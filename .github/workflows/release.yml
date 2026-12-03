@@ -62,16 +62,27 @@ jobs:
               with:
                   merge-multiple: true
 
-            - name: Draft release, or replace the archives of the existing release
+            - name: Draft release, or replace the archives of a draft release; never of a published one
               env:
                   GH_TOKEN: ${{ github.token }}
+              shell: bash
               run: |
-                  if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+                  set -euo pipefail
+                  if is_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+                          --json isDraft --jq .isDraft 2> release-lookup-error.txt); then
+                      if [ "$is_draft" != "true" ]; then
+                          echo "::error::Release $GITHUB_REF_NAME is published: its archives are not replaced."
+                          exit 1
+                      fi
                       gh release upload "$GITHUB_REF_NAME" sameroot-*.tar.gz* \
                           --repo "$GITHUB_REPOSITORY" --clobber
-                  else
+                  elif grep -q "release not found" release-lookup-error.txt; then
                       gh release create "$GITHUB_REF_NAME" sameroot-*.tar.gz* \
                           --repo "$GITHUB_REPOSITORY" --draft --prerelease \
                           --title "Sameroot $GITHUB_REF_NAME (experimental)" \
                           --notes "Experimental prototype: the format may still break. See README and docs/threat-model.md."
+                  else
+                      cat release-lookup-error.txt >&2
+                      echo "::error::The lookup of release $GITHUB_REF_NAME failed."
+                      exit 1
                   fi
