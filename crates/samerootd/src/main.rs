@@ -3341,7 +3341,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         _ => {}
                     }
-                    node.public.end_round(db, result.is_ok());
+                    let still_waiting = !announce
+                        && node.public.pending_joins().contains(&db)
+                        && !node.holds_genesis(&db);
+                    if still_waiting {
+                        node.public.end_waiting_join_round(db);
+                    } else {
+                        node.public.end_round(db, result.is_ok());
+                    }
                 });
             }
         }
