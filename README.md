@@ -151,16 +151,15 @@ through n0's public relays.
 - Use a throwaway database, and machines (or virtual machines) where you can delete
   `~/.sameroot` afterwards.
 - Use the same release on every machine.
-- Demonstration 1 works with the latest release. Demonstration 2 needs
-  `sameroot offline`, which is new in the next release, after v0.1.3. Public
-  discovery is also new in the next release. Until then, build from source for them.
+- Use v0.2.0 or later: it has `sameroot offline` (demonstration 2) and public
+  discovery.
 - The agent steps use Claude Code. Any MCP client works; [docs/mcp.md](docs/mcp.md)
   shows Codex and Antigravity.
 
 **On each machine, install the binaries and start the node:**
 
 ```bash
-VERSION=v0.1.3                     # the tag of the latest release
+VERSION=v0.2.0                     # the tag of the latest release
 TARGET=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
 curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE
@@ -242,7 +241,7 @@ until sameroot status >/dev/null 2>&1; do sleep 1; done
 ### 2. Two agents write apart, then agree
 
 This demonstration uses the mesh of demonstration 1, with all three nodes running. It
-needs the next release (`sameroot offline`). The clocks of the machines must be
+needs `sameroot offline` (v0.2.0 or later). The clocks of the machines must be
 correct, because the newest write wins.
 
 1. On B, take the node apart:
@@ -267,7 +266,7 @@ correct, because the newest write wins.
 
 ### Joining with the database id only
 
-With public discovery (new in the next release), a machine joins with the database id
+With public discovery (v0.2.0 or later), a machine joins with the database id
 only. The holders announce the database in the public BitTorrent Mainline DHT.
 
 ```bash
