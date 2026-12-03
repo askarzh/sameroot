@@ -1,0 +1,26 @@
+{
+  "description": "sameroot-seal version 2 known answers: sealed values made with the fixed key, origin, nonce and plaintext below, one for each subspace (`shared`, or an owner key in hex); and hidden names for one writer.",
+  "key": "7171717171717171717171717171717171717171717171717171717171717171",
+  "keyId": "8dc8bf9fe7c5bb86",
+  "nonce": "737373737373737373737373737373737373737373737373",
+  "origin": "7272727272727272727272727272727272727272727272727272727272727272",
+  "plaintext": "{\"$sameroot\":1,\"key\":\"notes/topic\",\"value\":\"remember this\"}",
+  "sealed": [
+    {
+      "path": "notes/topic",
+      "sealed": "535253328dc8bf9fe7c5bb86737373737373737373737373737373737373737373737373ddadfa93aaed133df4e90a5c7a3214a4af0b3928786e246b1e177dd4fd3c154fc3bacbd66641e1eab68ab8e1e5345ac416e39f4d99d20c0019a21b320674b138f4bb6626e2f198c997a718",
+      "subspace": "shared"
+    },
+    {
+      "path": "notes/topic",
+      "sealed": "535253328dc8bf9fe7c5bb86737373737373737373737373737373737373737373737373ddadfa93aaed133df4e90a5c7a3214a4af0b3928786e246b1e177dd4fd3c154fc3bacbd66641e1eab68ab8e1e5345ac416e39f4d99d20c0019a21b4f2fa2d3b8de4fbce4222abb2fefcc83",
+      "subspace": "7474747474747474747474747474747474747474747474747474747474747474"
+    }
+  ],
+  "writer": "7575757575757575757575757575757575757575757575757575757575757575",
+  "writerHiddenPaths": {
+    "a": "~/x6vgbxq3qnndmo3gihbfzzyy4m",
+    "notes/topic": "~/bwi4m7bizpbx4tygjdtamaczwm/p43kmj23pvdbpmjih4eogwcc5i",
+    "projects/apollo/plan": "~/dmcnufajxy2drg5y3l5m6petdm/6wqwiuwta32hwar2fplu74y55m/n45vugnfwt27m4t7uunq5ihbli"
+  }
+}

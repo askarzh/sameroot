@@ -213,8 +213,13 @@ endpoints in the local network. It needs iroh 1.0 or later.
   with the blind opening. An endpoint that does not hold the database learns nothing and
   drops the stream. A holder accepts, and it goes into the known peers with the source
   `local`.
-- The node dials a found endpoint again only after mDNS reported it as expired and then
-  found it again.
+- The node tries each endpoint that mDNS sees again in each redial round (every 15 s),
+  for each database that has no session with that endpoint.
+- A refusal stops these dials for that endpoint and database for 10 minutes, or until
+  mDNS reports the endpoint as expired. A refusal is a "not a holder" answer, a wrong
+  reply, or no answer in time: a busy holder can look like a stranger.
+- A known peer with the source `local` is redialled with the blind opening, not with
+  the plain one.
 - This step also works for a node that runs with no relay (`SAMEROOT_RELAY=none`).
 
 **What the local network sees.** That the machine runs Sameroot, its endpoint id, and

@@ -26,7 +26,12 @@
 //!   many writers write there (`public-shared`, `shared-writers`,
 //!   `namespace-per-writer`). Each agent writes under `agents/<its key>/`, signed by a
 //!   key of its own that has no certificate; `memory_get`, `memory_provenance` and
-//!   `memory_list` take a `writer` to read another agent's keys.
+//!   `memory_list` take a `writer` to read another agent's keys. Names there are hidden
+//!   with the writer's key mixed in, so equal names of two agents give unrelated
+//!   tokens.
+//!
+//! Values are sealed for the subspace that the write goes to (`shared`, or the node's
+//! `writesAs`), and opened with the subspace of their entry.
 
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
@@ -34,7 +39,7 @@ use std::path::PathBuf;
 
 use sameroot_core::cbor::{Map, Value};
 use sameroot_rpc::{Fields, request};
-use sameroot_seal::{MemoryKey, is_hidden_path, is_sealed, sealed_key_id};
+use sameroot_seal::{MemoryKey, SealedSubspace, is_hidden_path, is_sealed, sealed_key_id};
 use serde_json::{Value as Json, json};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -61,12 +66,34 @@ struct Ctx {
     hide_names: bool,
     allow_plaintext: bool,
     db_prefix: String,
-    db: RefCell<Option<[u8; 32]>>,
+    db: RefCell<Option<SelectedDatabase>>,
     /// `SAMEROOT_SUBSPACE=shared`: keys live in the shared subspace, under
     /// `agents/<writer key>/`.
     shared: bool,
     /// This agent's key in the shared subspace, once the node told it.
     own_writer: RefCell<Option<String>>,
+}
+
+/// The selected database, as the node's `status` told it.
+#[derive(Clone, Copy)]
+struct SelectedDatabase {
+    /// The origin of the database's succession chain: values are sealed for it.
+    origin: [u8; 32],
+    /// The subspace this node writes in (`writesAs`), when the node told it.
+    writes_as: Option<SealedSubspace>,
+}
+
+/// Where the keys of one writer live: the path prefix and, in the shared subspace,
+/// the writer whose key is mixed into the hidden names.
+struct Namespace {
+    prefix: String,
+    writer: Option<[u8; 32]>,
+}
+
+/// Bytes ready to store: sealed for a subspace, or plain when there is no key.
+struct Prepared {
+    bytes: Vec<u8>,
+    sealed_for: Option<SealedSubspace>,
 }
 
 /// A value as read back: the name it was stored under, the value, and how it was
@@ -118,6 +145,17 @@ fn node_rpc(req: Map) -> Result<Map, String> {
     }
 }
 
+fn bytes_from_hex<const LEN: usize>(text: &str) -> Option<[u8; LEN]> {
+    if text.len() != 2 * LEN {
+        return None;
+    }
+    let mut out = [0u8; LEN];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * index..2 * index + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 fn decode_plain(bytes: &[u8]) -> Json {
     match std::str::from_utf8(bytes) {
         Ok(s) => serde_json::from_str(s).unwrap_or_else(|_| Json::String(s.to_owned())),
@@ -131,8 +169,18 @@ impl Ctx {
     /// (the node derives it), so a value carried into a successor opens there too and
     /// every client of the chain seals alike, whichever member `SAMEROOT_DB` names.
     fn db(&self, rpc: Rpc) -> Result<[u8; 32], String> {
-        if let Some(d) = *self.db.borrow() {
-            return Ok(d);
+        Ok(self.selected_database(rpc)?.origin)
+    }
+
+    /// The selected database: the origin of its chain and the subspace this node
+    /// writes in, from the node's `status`, asked once.
+    ///
+    /// Without `SAMEROOT_DB`, a database already succeeded by another isn't a
+    /// candidate of its own: requests go to its successor. A node that predates
+    /// origins gives no origin; then the database's own id is the origin.
+    fn selected_database(&self, rpc: Rpc) -> Result<SelectedDatabase, String> {
+        if let Some(selected) = *self.db.borrow() {
+            return Ok(selected);
         }
         let r = rpc(request("status"))?;
         let dbs: Vec<&Map> = r
@@ -147,8 +195,6 @@ impl Ctx {
                 m.text("id")
                     .is_some_and(|id| id.starts_with(&self.db_prefix))
             })
-            // Without SAMEROOT_DB, a database already succeeded by another isn't a
-            // candidate of its own: requests go to its successor.
             .filter(|m| !self.db_prefix.is_empty() || m.flag("followed") != Some(true))
             .collect();
         let [m] = dbs.as_slice() else {
@@ -156,7 +202,6 @@ impl Ctx {
         };
         let id = match (m.text("origin"), m.text("id")) {
             (Some(o), _) => o,
-            // A node that predates origins: the database's own id.
             (None, Some(id)) if m.get("successor").is_none() && m.get("followed").is_none() => id,
             _ => {
                 return Err(
@@ -166,15 +211,33 @@ impl Ctx {
                 );
             }
         };
-        let bytes: Vec<u8> = (0..id.len())
-            .step_by(2)
-            .filter_map(|i| u8::from_str_radix(id.get(i..i + 2)?, 16).ok())
-            .collect();
-        let d: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| "bad database id from the node".to_owned())?;
-        *self.db.borrow_mut() = Some(d);
-        Ok(d)
+        let selected = SelectedDatabase {
+            origin: bytes_from_hex(id).ok_or("bad database id from the node")?,
+            writes_as: m.text("writesAs").and_then(|text| text.parse().ok()),
+        };
+        *self.db.borrow_mut() = Some(selected);
+        Ok(selected)
+    }
+
+    /// The subspace that a write goes to: the shared subspace in shared mode,
+    /// otherwise the `writesAs` of the selected database.
+    fn write_subspace(&self, rpc: Rpc) -> Result<SealedSubspace, String> {
+        if self.shared {
+            return Ok(SealedSubspace::Shared);
+        }
+        self.selected_database(rpc)?.writes_as.ok_or_else(|| {
+            "the node did not tell the subspace it writes in (`writesAs`), so values can't be \
+             sealed for it: update samerootd"
+                .to_owned()
+        })
+    }
+
+    /// Takes the subspace that the node reports for a write as the one it writes in,
+    /// when it is not the one known before (e.g. a certificate was added since).
+    fn note_write_subspace(&self, written_in: SealedSubspace) {
+        if let Some(selected) = self.db.borrow_mut().as_mut() {
+            selected.writes_as = Some(written_in);
+        }
     }
 
     /// The writer whose keys a request is about, as 64 hex digits: `writer` when
@@ -197,13 +260,22 @@ impl Ctx {
         Ok(own)
     }
 
-    /// The prefix of a writer's keys: `agents/<writer>/` in the shared subspace,
-    /// nothing otherwise.
-    fn namespace(&self, writer: Option<&str>, rpc: Rpc) -> Result<String, String> {
+    /// Where a writer's keys live: under `agents/<writer>/` in the shared subspace,
+    /// with names hidden for that writer; at the root otherwise.
+    fn namespace(&self, writer: Option<&str>, rpc: Rpc) -> Result<Namespace, String> {
         if !self.shared {
-            return Ok(String::new());
+            return Ok(Namespace {
+                prefix: String::new(),
+                writer: None,
+            });
         }
-        Ok(format!("agents/{}/", self.writer_hex(writer, rpc)?))
+        let writer_hex = self.writer_hex(writer, rpc)?;
+        Ok(Namespace {
+            writer: Some(
+                bytes_from_hex(&writer_hex).ok_or("the node gave a bad key for this agent")?,
+            ),
+            prefix: format!("agents/{writer_hex}/"),
+        })
     }
 
     /// Adds what selects the shared subspace to a node request.
@@ -223,23 +295,21 @@ impl Ctx {
         self.key.as_ref().filter(|_| self.hide_names)
     }
 
-    /// Where a name is stored: its hidden path, or the name itself.
-    fn stored_path(&self, name: &str) -> String {
-        match self.hider() {
-            Some(k) => k.hide_path(name),
-            None => name.to_owned(),
-        }
+    /// Where a name is stored in `namespace`: the prefix, then the hidden path (for
+    /// the writer of the namespace in the shared subspace), or the name itself.
+    fn stored_path(&self, namespace: &Namespace, name: &str) -> String {
+        let inner_path = match (self.hider(), &namespace.writer) {
+            (Some(k), Some(writer)) => k.hide_path_for_writer(writer, name),
+            (Some(k), None) => k.hide_path(name),
+            (None, _) => name.to_owned(),
+        };
+        format!("{}{inner_path}", namespace.prefix)
     }
 
-    /// The bytes to store for `value` under `name` (at `path`): sealed, with the
-    /// real name inside when names are hidden.
-    fn seal(
-        &self,
-        path: &str,
-        name: &str,
-        value: &Json,
-        rpc: Rpc,
-    ) -> Result<(Vec<u8>, bool), String> {
+    /// The bytes to store for `value` under `name` (at `path`): sealed for the
+    /// subspace that the write goes to, with the real name inside when names are
+    /// hidden.
+    fn seal(&self, path: &str, name: &str, value: &Json, rpc: Rpc) -> Result<Prepared, String> {
         let body = if self.hider().is_some() {
             json!({ ENVELOPE: 1, "key": name, "value": value })
         } else {
@@ -248,8 +318,17 @@ impl Ctx {
         self.check_writes_allowed()?;
         let plain = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         match &self.key {
-            Some(k) => Ok((k.seal(&self.db(rpc)?, path, &plain), true)),
-            None => Ok((plain, false)),
+            Some(k) => {
+                let subspace = self.write_subspace(rpc)?;
+                Ok(Prepared {
+                    bytes: k.seal(&self.db(rpc)?, &subspace, path, &plain),
+                    sealed_for: Some(subspace),
+                })
+            }
+            None => Ok(Prepared {
+                bytes: plain,
+                sealed_for: None,
+            }),
         }
     }
 
@@ -268,8 +347,9 @@ impl Ctx {
         ))
     }
 
-    /// Reads stored bytes found at `path`.
-    fn open(&self, path: &str, bytes: &[u8], rpc: Rpc) -> Opened {
+    /// Reads stored bytes found at `path` in `subspace` (the node's text: `shared` or
+    /// a key in hex).
+    fn open(&self, path: &str, subspace: &str, bytes: &[u8], rpc: Rpc) -> Opened {
         if !is_sealed(bytes) {
             return Opened {
                 name: None,
@@ -284,10 +364,15 @@ impl Ctx {
                 sealed: true,
             };
         };
-        match self
-            .db(rpc)
-            .and_then(|db| k.open(&db, path, bytes).map_err(|e| e.to_string()))
-        {
+        let opened = subspace
+            .parse::<SealedSubspace>()
+            .map_err(|e| format!("the node gave a bad subspace for this entry: {e}"))
+            .and_then(|subspace| {
+                let origin = self.db(rpc)?;
+                k.open(&origin, &subspace, path, bytes)
+                    .map_err(|e| e.to_string())
+            });
+        match opened {
             Ok(plain) => {
                 let body = decode_plain(&plain);
                 if body.get(ENVELOPE) == Some(&json!(1)) {
@@ -324,8 +409,8 @@ impl Ctx {
         rpc: Rpc,
     ) -> Result<Option<Map>, String> {
         let namespace = self.namespace(writer, rpc)?;
-        let mut paths = vec![format!("{namespace}{}", self.stored_path(name))];
-        let plain = format!("{namespace}{name}");
+        let mut paths = vec![self.stored_path(&namespace, name)];
+        let plain = format!("{}{name}", namespace.prefix);
         if paths[0] != plain {
             paths.push(plain);
         }
@@ -370,7 +455,7 @@ impl Ctx {
         }
         let mut shown = name.map(str::to_owned);
         if let Some(v) = e.bytes("value") {
-            let o = self.open(path, v, rpc);
+            let o = self.open(path, e.text("subspace").unwrap_or(""), v, rpc);
             if shown.is_none() {
                 shown = o.name.clone();
             }
@@ -448,6 +533,17 @@ fn list_at(prefix: Option<&str>, ctx: &Ctx, rpc: Rpc) -> Result<Vec<Map>, String
     }
 }
 
+/// Writes `bytes` at `path`; the result is the node's entry for the write.
+fn put_value(ctx: &Ctx, path: &str, bytes: &[u8], rpc: Rpc) -> Result<Option<Map>, String> {
+    let mut m = ctx.in_subspace(request("put"), true);
+    m.insert("path", Value::Text(path.to_owned()))
+        .insert("value", Value::Bytes(bytes.to_vec()));
+    Ok(match rpc(m)?.get("entry") {
+        Some(Value::Map(e)) => Some(e.clone()),
+        _ => None,
+    })
+}
+
 /// Runs one tool; the result is the JSON shown to the agent.
 fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, String> {
     match name {
@@ -489,21 +585,31 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
         "memory_set" => {
             let key = arg(args, "key")?;
             let value = args.get("value").ok_or("`value` is required")?;
-            let path = format!("{}{}", ctx.namespace(None, rpc)?, ctx.stored_path(key));
-            let (bytes, sealed) = ctx.seal(&path, key, value, rpc)?;
-            let mut m = ctx.in_subspace(request("put"), true);
-            m.insert("path", Value::Text(path.clone()))
-                .insert("value", Value::Bytes(bytes));
-            let r = rpc(m)?;
-            let (id, ts) = match r.get("entry") {
-                Some(Value::Map(e)) => (
+            let path = ctx.stored_path(&ctx.namespace(None, rpc)?, key);
+            let mut prepared = ctx.seal(&path, key, value, rpc)?;
+            let mut written = put_value(ctx, &path, &prepared.bytes, rpc)?;
+            let written_in = written
+                .as_ref()
+                .and_then(|e| e.text("subspace"))
+                .and_then(|text| text.parse::<SealedSubspace>().ok());
+            if let (Some(sealed_for), Some(written_in)) = (prepared.sealed_for, written_in)
+                && sealed_for != written_in
+            {
+                ctx.note_write_subspace(written_in);
+                prepared = ctx.seal(&path, key, value, rpc)?;
+                written = put_value(ctx, &path, &prepared.bytes, rpc)?;
+            }
+            let (id, ts) = match &written {
+                Some(e) => (
                     json!(e.text("id").unwrap_or("")),
                     json!(e.uint("ts").unwrap_or(0)),
                 ),
-                _ => (Json::Null, Json::Null),
+                None => (Json::Null, Json::Null),
             };
-            Ok(json!({ "stored": true, "key": key, "encrypted": sealed,
-                       "nameHidden": ctx.hider().is_some(), "id": id, "ts": ts }))
+            Ok(
+                json!({ "stored": true, "key": key, "encrypted": prepared.sealed_for.is_some(),
+                       "nameHidden": ctx.hider().is_some(), "id": id, "ts": ts }),
+            )
         }
         "memory_get" | "memory_provenance" => {
             let key = arg(args, "key")?;
@@ -530,12 +636,12 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                 entries = list_at(Some("agents"), ctx, rpc)?;
             } else {
                 let namespace = ctx.namespace(args.get("writer").and_then(Json::as_str), rpc)?;
-                let under = |p: &str| format!("{namespace}{p}");
-                let whole = namespace.trim_end_matches('/');
+                let under = |p: &str| format!("{}{p}", namespace.prefix);
+                let whole = namespace.prefix.trim_end_matches('/');
                 match (prefix, ctx.hider()) {
                     (None, _) => entries = list_at((!whole.is_empty()).then_some(whole), ctx, rpc)?,
                     (Some(p), Some(_)) => {
-                        entries.extend(list_at(Some(&under(&ctx.stored_path(p))), ctx, rpc)?);
+                        entries.extend(list_at(Some(&ctx.stored_path(&namespace, p)), ctx, rpc)?);
                         entries.extend(list_at(Some(&under(p)), ctx, rpc)?);
                     }
                     (Some(p), None) => entries = list_at(Some(&under(p)), ctx, rpc)?,
@@ -593,7 +699,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
             ctx.check_writes_allowed()?;
             let path = match ctx.find(key, false, None, rpc)? {
                 Some(e) => e.text("path").unwrap_or(key).to_owned(),
-                None => format!("{}{}", ctx.namespace(None, rpc)?, ctx.stored_path(key)),
+                None => ctx.stored_path(&ctx.namespace(None, rpc)?, key),
             };
             let mut m = ctx.in_subspace(request("del"), true);
             m.insert("path", Value::Text(path));
@@ -736,11 +842,17 @@ mod tests {
     const DB_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
     const AGENT_HEX: &str = "abababababababababababababababababababababababababababababababab";
     const OTHER_HEX: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const OWNER_HEX: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const DEVICE_HEX: &str = "dededededededededededededededededededededededededededededededede";
 
     /// A fake node: a key-value map behind the same RPC shapes as samerootd. It keeps
-    /// the raw paths and bytes, so tests see what the ledger would hold.
+    /// the raw paths and bytes, so tests see what the ledger would hold. It records
+    /// the subspace of each write (`shared`, or `writes_as`) and reports it in the
+    /// entries, but it does not keep the subspaces apart.
     struct Fake {
         store: RefCell<BTreeMap<String, Vec<u8>>>,
+        subspace_of_path: RefCell<BTreeMap<String, String>>,
+        writes_as: RefCell<String>,
         shared_writes: RefCell<u32>,
         deleted_paths: RefCell<Vec<String>>,
         signer: RefCell<String>,
@@ -750,6 +862,8 @@ mod tests {
         fn new() -> Fake {
             Fake {
                 store: RefCell::new(BTreeMap::new()),
+                subspace_of_path: RefCell::new(BTreeMap::new()),
+                writes_as: RefCell::new(OWNER_HEX.into()),
                 shared_writes: RefCell::new(0),
                 deleted_paths: RefCell::new(Vec::new()),
                 signer: RefCell::new("aa".into()),
@@ -758,11 +872,17 @@ mod tests {
 
         fn call(&self, req: Map) -> Result<Map, String> {
             let entry = |path: &str, v: Option<&Vec<u8>>| {
+                let subspace = self
+                    .subspace_of_path
+                    .borrow()
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| self.writes_as.borrow().clone());
                 let mut e = Map::new();
                 e.insert("path", Value::Text(path.into()))
                     .insert("ts", Value::Uint(1))
                     .insert("signer", Value::Text(self.signer.borrow().clone()))
-                    .insert("subspace", Value::Text("bb".into()))
+                    .insert("subspace", Value::Text(subspace))
                     .insert("id", Value::Text("cc".into()))
                     .insert("deleted", Value::Bool(false))
                     .insert_opt("value", v.cloned().map(Value::Bytes));
@@ -771,10 +891,16 @@ mod tests {
             let mut out = sameroot_rpc::ok();
             match req.text("op").unwrap_or("") {
                 "put" => {
-                    if req.flag("shared") == Some(true) {
-                        *self.shared_writes.borrow_mut() += 1;
-                    }
                     let p = req.text("path").unwrap().to_owned();
+                    let subspace = if req.flag("shared") == Some(true) {
+                        *self.shared_writes.borrow_mut() += 1;
+                        "shared".to_owned()
+                    } else {
+                        self.writes_as.borrow().clone()
+                    };
+                    self.subspace_of_path
+                        .borrow_mut()
+                        .insert(p.clone(), subspace);
                     self.store
                         .borrow_mut()
                         .insert(p.clone(), req.bytes("value").unwrap().to_vec());
@@ -810,7 +936,8 @@ mod tests {
                 }
                 "status" => {
                     let mut db = Map::new();
-                    db.insert("id", Value::Text(DB_HEX.into()));
+                    db.insert("id", Value::Text(DB_HEX.into()))
+                        .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                     out.insert("device", Value::Text("dd".into()))
                         .insert("databases", Value::Array(vec![Value::Map(db)]));
                 }
@@ -969,6 +1096,125 @@ mod tests {
         assert_eq!(r["result"]["isError"], json!(true), "{r}");
     }
 
+    fn only_stored_entry(f: &Fake) -> (String, Vec<u8>) {
+        let store = f.store.borrow();
+        assert_eq!(store.len(), 1, "{:?}", store.keys());
+        let (path, bytes) = store.iter().next().unwrap();
+        (path.clone(), bytes.clone())
+    }
+
+    #[test]
+    fn a_shared_value_does_not_open_as_if_it_were_in_the_owner_subspace() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let writer_a = shared_ctx(&[9; 32], Some(AGENT_HEX));
+        call(
+            &writer_a,
+            &rpc,
+            "memory_set",
+            json!({ "key": "notes/a", "value": "one" }),
+        );
+        let (path, bytes) = only_stored_entry(&f);
+        assert_eq!(
+            writer_a.open(&path, "shared", &bytes, &rpc).value,
+            json!("one")
+        );
+        let copied = writer_a.open(&path, OWNER_HEX, &bytes, &rpc).value;
+        assert_eq!(copied["readable"], json!(false), "{copied}");
+
+        f.subspace_of_path
+            .borrow_mut()
+            .insert(path.clone(), OWNER_HEX.into());
+        let got = call(&writer_a, &rpc, "memory_get", json!({ "key": "notes/a" }));
+        assert_eq!(got["value"]["readable"], json!(false), "{got}");
+        let owner_view = ctx(Some(MemoryKey::from_bytes(&[9; 32]).unwrap()), true, false);
+        let listed = call(&owner_view, &rpc, "memory_list", json!({}));
+        assert_eq!(listed["items"][0]["value"]["readable"], json!(false));
+    }
+
+    #[test]
+    fn equal_names_of_two_writers_get_different_stored_paths() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let writer_a = shared_ctx(&[9; 32], Some(AGENT_HEX));
+        let writer_b = shared_ctx(&[9; 32], Some(OTHER_HEX));
+        for writer in [&writer_a, &writer_b] {
+            call(
+                writer,
+                &rpc,
+                "memory_set",
+                json!({ "key": "notes/a", "value": 1 }),
+            );
+        }
+        let inner_paths: Vec<String> = f
+            .store
+            .borrow()
+            .keys()
+            .map(|path| path.splitn(3, '/').nth(2).unwrap().to_owned())
+            .collect();
+        assert_eq!(inner_paths.len(), 2);
+        assert!(inner_paths.iter().all(|p| is_hidden_path(p)));
+        let tokens = |p: &str| -> Vec<String> { p.split('/').skip(1).map(str::to_owned).collect() };
+        for (token_of_a, token_of_b) in tokens(&inner_paths[0])
+            .iter()
+            .zip(tokens(&inner_paths[1]).iter())
+        {
+            assert_ne!(token_of_a, token_of_b);
+        }
+        let owner_tokens = MemoryKey::from_bytes(&[9; 32])
+            .unwrap()
+            .hide_path("notes/a");
+        assert!(!inner_paths.contains(&owner_tokens));
+        let read_by_b = call(
+            &writer_b,
+            &rpc,
+            "memory_get",
+            json!({ "key": "notes/a", "writer": AGENT_HEX }),
+        );
+        assert_eq!(read_by_b["value"], json!(1));
+    }
+
+    #[test]
+    fn values_are_sealed_for_the_subspace_the_node_writes_in() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let key_bytes = [4; 32];
+        let c = ctx(
+            Some(MemoryKey::from_bytes(&key_bytes).unwrap()),
+            true,
+            false,
+        );
+        call(&c, &rpc, "memory_set", json!({ "key": "a", "value": 1 }));
+        let (path, bytes) = only_stored_entry(&f);
+        let key = MemoryKey::from_bytes(&key_bytes).unwrap();
+        let origin = [7; 32];
+        let owner = OWNER_HEX.parse::<SealedSubspace>().unwrap();
+        assert!(key.open(&origin, &owner, &path, &bytes).is_ok());
+        assert!(
+            key.open(&origin, &SealedSubspace::Shared, &path, &bytes)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_changed_write_subspace_is_noticed_at_the_next_write() {
+        let f = Fake::new();
+        *f.writes_as.borrow_mut() = DEVICE_HEX.into();
+        let rpc = |m| f.call(m);
+        let c = ctx(Some(MemoryKey::from_bytes(&[4; 32]).unwrap()), true, false);
+        call(&c, &rpc, "memory_set", json!({ "key": "a", "value": 1 }));
+        *f.writes_as.borrow_mut() = OWNER_HEX.into();
+        call(&c, &rpc, "memory_set", json!({ "key": "b", "value": 2 }));
+        assert_eq!(
+            c.db.borrow().unwrap().writes_as,
+            Some(OWNER_HEX.parse().unwrap())
+        );
+        assert_eq!(
+            call(&c, &rpc, "memory_get", json!({ "key": "b" }))["value"],
+            json!(2)
+        );
+    }
+
     fn call(c: &Ctx, rpc: Rpc, name: &str, args: Json) -> Json {
         let msg = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": name, "arguments": args } });
         let r = handle(&msg, c, rpc).unwrap();
@@ -1004,7 +1250,8 @@ mod tests {
     #[test]
     fn a_deleted_hidden_name_does_not_fall_back_to_an_older_plain_one() {
         let c = ctx(Some(MemoryKey::generate()), true, false);
-        let hidden = c.stored_path("notes/a");
+        let no_node = |_: Map| -> Result<Map, String> { Err("no node".into()) };
+        let hidden = c.stored_path(&c.namespace(None, &no_node).unwrap(), "notes/a");
         assert_ne!(hidden, "notes/a");
         let rpc = move |req: Map| -> Result<Map, String> {
             let path = req.text("path").unwrap_or("").to_owned();
@@ -1029,13 +1276,14 @@ mod tests {
             c.db_prefix = prefix.into();
             assert_eq!(c.db(&rpc).unwrap(), [0xaa; 32], "SAMEROOT_DB={prefix:?}");
         }
-        // A sealed value carried into the successor opens with either prefix.
         let key = MemoryKey::generate();
-        let sealed = key.seal(&[0xaa; 32], "notes/a", b"carried");
+        let owner = SealedSubspace::Owner([0xee; 32]);
+        let sealed = key.seal(&[0xaa; 32], &owner, "notes/a", b"carried");
         let mut c = ctx(None, false, true);
         c.db_prefix = "bb".into();
         assert_eq!(
-            key.open(&c.db(&rpc).unwrap(), "notes/a", &sealed).unwrap(),
+            key.open(&c.db(&rpc).unwrap(), &owner, "notes/a", &sealed)
+                .unwrap(),
             b"carried"
         );
     }
