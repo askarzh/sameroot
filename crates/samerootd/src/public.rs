@@ -33,6 +33,9 @@ use sameroot_sync::OfferedPeer;
 
 /// The length of a window of time in seconds: each window has other keys.
 pub const DEFAULT_WINDOW_SECS: u64 = 600;
+/// The first wait before a join with the id only reads the DHT again, when its read
+/// found no holder. Each further wait is twice as long, at most a quarter of a window.
+pub const WAITING_JOIN_FIRST_RETRY: Duration = Duration::from_secs(15);
 /// The largest value that the DHT accepts in a mutable item (BEP 44).
 pub const MAX_ITEM_BYTES: usize = 1000;
 /// The length of the random nonce in front of the ciphertext.
@@ -344,6 +347,7 @@ pub struct PublicDiscovery {
     last_read_ms: Mutex<HashMap<Digest, u64>>,
     next_round_at: Mutex<HashMap<Digest, Instant>>,
     rounds_running: Mutex<HashSet<Digest>>,
+    waiting_join_reads: Mutex<HashMap<Digest, u32>>,
     client: tokio::sync::Mutex<Option<AsyncDht>>,
     /// Wakes the loop of the rounds when a database needs a round now.
     pub wake: tokio::sync::Notify,
@@ -361,6 +365,7 @@ impl PublicDiscovery {
             last_read_ms: Mutex::new(HashMap::new()),
             next_round_at: Mutex::new(HashMap::new()),
             rounds_running: Mutex::new(HashSet::new()),
+            waiting_join_reads: Mutex::new(HashMap::new()),
             client: tokio::sync::Mutex::new(None),
             wake: tokio::sync::Notify::new(),
             window_secs: window_secs.max(1),
@@ -411,6 +416,10 @@ impl PublicDiscovery {
             .set(*db, false)?;
         if ended {
             self.last_read_ms.lock().expect("last read").remove(db);
+            self.waiting_join_reads
+                .lock()
+                .expect("waiting join reads")
+                .remove(db);
         }
         Ok(ended)
     }
@@ -472,6 +481,32 @@ impl PublicDiscovery {
             .expect("next round")
             .insert(db, Instant::now() + wait);
         self.rounds_running.lock().expect("rounds").remove(&db);
+    }
+
+    /// Marks the round of a join with the id only as ended while no holder brought
+    /// the genesis yet. The next read comes after [`WAITING_JOIN_FIRST_RETRY`], then
+    /// after twice as long each time, at most a quarter of a window: a holder that
+    /// announced just after the first read is found within minutes, not in the next
+    /// window.
+    pub fn end_waiting_join_round(&self, db: Digest) {
+        let reads = {
+            let mut reads = self.waiting_join_reads.lock().expect("waiting join reads");
+            let count = reads.entry(db).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        self.next_round_at
+            .lock()
+            .expect("next round")
+            .insert(db, Instant::now() + self.waiting_join_wait(reads));
+        self.rounds_running.lock().expect("rounds").remove(&db);
+    }
+
+    fn waiting_join_wait(&self, reads: u32) -> Duration {
+        let longest = (Duration::from_secs(self.window_secs) / 4).max(WAITING_JOIN_FIRST_RETRY);
+        WAITING_JOIN_FIRST_RETRY
+            .saturating_mul(2u32.saturating_pow(reads.saturating_sub(1).min(16)))
+            .min(longest)
     }
 
     /// Forgets the schedule of the databases that no longer need rounds.
@@ -620,6 +655,15 @@ mod tests {
             )),
             peers: (0..count).map(|i| [i as u8 + 2; 32]).collect(),
         }
+    }
+
+    #[test]
+    fn a_waiting_join_reads_again_soon_then_less_often() {
+        let discovery = PublicDiscovery::load(&std::env::temp_dir(), DEFAULT_WINDOW_SECS, None);
+        let waits: Vec<u64> = (1..=6)
+            .map(|reads| discovery.waiting_join_wait(reads).as_secs())
+            .collect();
+        assert_eq!(waits, vec![15, 30, 60, 120, 150, 150]);
     }
 
     #[test]
