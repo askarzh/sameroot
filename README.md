@@ -84,12 +84,15 @@ the application, so the agent memory encrypts its values and hides its key names
   - one implementation;
   - a specification still in outline;
   - a format that may change before it's frozen;
-  - builds from source only, tested on Linux (x86-64 and arm64) and macOS.
+  - release binaries for Linux (x86-64, arm64) and macOS (Apple Silicon), or a build
+    from source; tested on Linux (x86-64 and arm64) and macOS.
 
 ## Try it
 
 Prebuilt binaries for Linux (x86-64, arm64) and macOS (Apple Silicon) are on the
-releases page. Or build from source (Rust 1.91 or later):
+[releases page](https://github.com/askarzh/sameroot/releases); the
+[demonstrations](#demonstrations) below use them. Or build from source (Rust 1.91 or
+later):
 
 ```bash
 cargo build --release -p samerootd -p sameroot -p sameroot-mcp
@@ -138,6 +141,151 @@ revoked without the others.
 - revoking a lost device or a leaked agent key;
 - moving to a successor database and collecting the old one;
 - relays and services.
+
+## Demonstrations
+
+Two demonstrations on three machines, A, B and C, with the release binaries. Each
+machine needs internet access. When two nodes cannot connect directly, they connect
+through n0's public relays.
+
+- Use a throwaway database, and machines (or virtual machines) where you can delete
+  `~/.sameroot` afterwards.
+- Use the same release on every machine.
+- Demonstration 1 works with the latest release. Demonstration 2 needs
+  `sameroot offline`, which is new in the next release, after v0.1.3. Public
+  discovery is also new in the next release. Until then, build from source for them.
+- The agent steps use Claude Code. Any MCP client works; [docs/mcp.md](docs/mcp.md)
+  shows Codex and Antigravity.
+
+**On each machine, install the binaries and start the node:**
+
+```bash
+VERSION=v0.1.3                     # the tag of the latest release
+TARGET=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
+curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE
+curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE.sha256
+shasum -a 256 -c $ARCHIVE.sha256   # or: sha256sum -c $ARCHIVE.sha256
+tar -xzf $ARCHIVE
+mkdir -p ~/.local/bin
+cp sameroot-$VERSION-$TARGET/sameroot sameroot-$VERSION-$TARGET/samerootd \
+   sameroot-$VERSION-$TARGET/sameroot-mcp ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
+
+samerootd 2>>/tmp/samerootd.log &  # the node; its log goes to /tmp/samerootd.log
+until sameroot status >/dev/null 2>&1; do sleep 1; done
+```
+
+### 1. Agents on three machines share one memory, with no centre
+
+1. On A, create the owner key, the database and the memory key:
+
+   ```bash
+   sameroot owner init
+   sameroot owner create-db demo   # the line "database <db>" gives the full id
+   sameroot invite                 # sameroot:join?v=1&db=…&id=…: give it to B and C
+   sameroot-mcp keygen             # the memory key, in ~/.sameroot/memory.key
+   ```
+
+2. On B and on C, join with A's invite, and wait until `status` lists the database:
+
+   ```bash
+   sameroot join 'sameroot:join?v=1&db=…&id=…'
+   until sameroot status | grep -q '^database '; do sleep 1; done
+   sameroot status | grep '^device'   # this machine's device key
+   ```
+
+3. On A, delegate B and C, and copy the memory key to them:
+
+   ```bash
+   sameroot owner delegate <db> <device key of B> --name b   # prints a certificate for B
+   sameroot owner delegate <db> <device key of C> --name c   # prints a certificate for C
+   scp -p ~/.sameroot/memory.key B:.sameroot/memory.key
+   scp -p ~/.sameroot/memory.key C:.sameroot/memory.key
+   ```
+
+4. On B and on C, install the certificate of that machine, and check the memory key:
+
+   ```bash
+   sameroot cert add <certificate>
+   sameroot-mcp key-id             # the same id on A, B and C
+   ```
+
+5. On each machine, register the memory with an agent name of its own (`agent-a`,
+   `agent-b`, `agent-c`):
+
+   ```bash
+   claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=agent-b \
+     -- "$(command -v sameroot-mcp)"
+   ```
+
+6. On B, wait until B has a session with A and with C. B knows C only because A told
+   it (`exchange`):
+
+   ```bash
+   until sameroot status | grep -q '2 peer session'; do sleep 1; done
+   sameroot status                 # "2 peer session(s)", and a "known:" line with "exchange"
+   ```
+
+7. On A, stop the node: `pkill -x samerootd`. Now there is no machine in the middle.
+8. In Claude Code on B, ask: "Use memory_set to store `demo/greeting` with the value
+   `hello from B`."
+9. In Claude Code on C, ask: "Use memory_get to read `demo/greeting`, then
+   memory_provenance for it." The value is `hello from B`. The provenance names the
+   signer, the key of agent-b, and the time of the write.
+10. On B and on C, run `sameroot status`. The `state` of the database is the same on
+    both machines.
+11. On A, start the node again (`samerootd 2>>/tmp/samerootd.log &`). Within about
+    15 s, `sameroot status` on A shows the same `state` as B and C, and `sameroot list` on A
+    shows the new record, sealed: `[sealed · key … · N bytes]`.
+
+### 2. Two agents write apart, then agree
+
+This demonstration uses the mesh of demonstration 1, with all three nodes running. It
+needs the next release (`sameroot offline`). The clocks of the machines must be
+correct, because the newest write wins.
+
+1. On B, take the node apart:
+
+   ```bash
+   sameroot offline on
+   sameroot status                 # an "offline" line and "0 peer session(s)"
+   ```
+
+2. In Claude Code on B, ask: "Use memory_set to store `demo/from-b` with the value
+   `written on B`, and `demo/shared` with the value `B`."
+3. Then, in Claude Code on A, ask: "Use memory_set to store `demo/from-a` with the
+   value `written on A`, and `demo/shared` with the value `A`." A writes `demo/shared`
+   later than B.
+4. On A and on B, run `sameroot status`. The `state` is different on the two machines.
+5. On B, connect again: `sameroot offline off`.
+6. Within about 15 s, `sameroot status` on A and on B shows one `state`. Ask the agent
+   on each machine to read `demo/from-a`, `demo/from-b` and `demo/shared` with
+   memory_get. Both machines have both keys, and `demo/shared` is `A` on both. The
+   rule of the database is `lww` (the `rules:` line of `status`): the newest write
+   wins.
+
+### Joining with the database id only
+
+With public discovery (new in the next release), a machine joins with the database id
+only. The holders announce the database in the public BitTorrent Mainline DHT.
+
+```bash
+sameroot discover public on                  # on a holder, for example A
+sameroot invite --public                     # sameroot:join?v=1&db=<id>
+sameroot join 'sameroot:join?v=1&db=<id>'    # on a new machine
+until sameroot status | grep -q '^database '; do sleep 5; done
+```
+
+While it waits, `sameroot status` on the new machine shows a `joining` line. The DHT
+is public and slow, so this can take from seconds to some minutes. Turn it off again
+with `sameroot discover public off` on the holder. See
+[operations](docs/operations.md#public-discovery) for what the DHT sees.
+
+**Clean up.** On each machine, stop the node (`pkill -x samerootd`), remove the
+registration (`claude mcp remove --scope user sameroot`), and delete `~/.sameroot`. On
+A, also delete `~/.sameroot-owner`. Do this only on machines where they hold nothing
+else.
 
 ## What works
 

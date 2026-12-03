@@ -15,7 +15,7 @@ depth of a key. Don't store credentials.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `memory_status` | — | Device, databases (records, root, peers), selected database, encryption key id |
+| `memory_status` | — | Device, `offline` (the node has no peer connections), databases (records, root, peers, `valuesMissing`, and `writeError` when the node cannot write), selected database, encryption key id |
 | `memory_set` | `key`, `value` (any JSON) | The record id and time, `encrypted` |
 | `memory_get` | `key` | `found`, `value`, `encrypted`, `signer`, `ts`, `id` |
 | `memory_list` | `prefix`, `limit` (default 100, at most 1000), `after` (the previous `next`), `keys_only` | `count` (all keys), `items` (one page, in key order), `next` |
@@ -76,7 +76,7 @@ used with `SAMEROOT_SUBSPACE=shared`:
 
 ```bash
 claude mcp add --scope user team -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
-  -e SAMEROOT_SUBSPACE=shared -- $PWD/target/release/sameroot-mcp
+  -e SAMEROOT_SUBSPACE=shared -- "$(command -v sameroot-mcp)"
 ```
 
 ## Encryption
@@ -134,24 +134,30 @@ the memory seals what it stores (`crates/sameroot-seal`).
 
 ## Registering
 
+These examples use the defaults: the node's home is `~/.sameroot`, the memory key is
+`~/.sameroot/memory.key`, and `sameroot-mcp` is on `PATH`. If you use another home,
+add `SAMEROOT_HOME` to the environment. Give each agent its own name in
+`SAMEROOT_AGENT`. Replace `<db>` with the database id or a prefix of it.
+
 Claude Code (user scope):
 
-```
-claude mcp add --scope user sameroot -e SAMEROOT_HOME=$HOME/sameroot-proto/home -e SAMEROOT_DB=<db> -- $HOME/sameroot-proto/bin/sameroot-mcp
+```bash
+claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
+  -- "$(command -v sameroot-mcp)"
 ```
 
 Codex (`~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.sameroot]
-command = "/home/<user>/sameroot-proto/bin/sameroot-mcp"
-env = { SAMEROOT_HOME = "/home/<user>/sameroot-proto/home", SAMEROOT_DB = "<db>" }
+command = "sameroot-mcp"    # or an absolute path, e.g. "/home/<user>/.local/bin/sameroot-mcp"
+env = { SAMEROOT_DB = "<db>", SAMEROOT_AGENT = "codex" }
 ```
 
 Antigravity CLI (`agy`):
 
-```
-agy mcp add -e SAMEROOT_HOME=$HOME/sameroot-proto/home -e SAMEROOT_DB=<db> sameroot $HOME/sameroot-proto/bin/sameroot-mcp
+```bash
+agy mcp add -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=agy sameroot "$(command -v sameroot-mcp)"
 ```
 
 (Flags go before the name; `agy mcp list` shows it.)

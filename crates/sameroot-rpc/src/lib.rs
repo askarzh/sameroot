@@ -15,6 +15,25 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Largest RPC frame.
 pub const MAX_FRAME: usize = 32 << 20;
 
+/// The version of this build: the workspace version, and the commit in parentheses when
+/// the build had the environment variable `SAMEROOT_BUILD_COMMIT`, e.g. `0.1.3 (abc1234)`.
+pub fn build_version() -> String {
+    version_with_commit(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("SAMEROOT_BUILD_COMMIT"),
+    )
+}
+
+fn version_with_commit(package_version: &str, build_commit: Option<&str>) -> String {
+    match build_commit
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+    {
+        Some(commit) => format!("{package_version} ({commit})"),
+        None => package_version.to_owned(),
+    }
+}
+
 /// Builds a request map.
 pub fn request(op: &str) -> Map {
     let mut m = Map::new();
@@ -311,6 +330,17 @@ impl InviteFields {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_build_version_names_the_commit_only_when_the_build_had_one() {
+        assert_eq!(version_with_commit("0.1.3", None), "0.1.3");
+        assert_eq!(version_with_commit("0.1.3", Some("")), "0.1.3");
+        assert_eq!(
+            version_with_commit("0.1.3", Some("abc1234")),
+            "0.1.3 (abc1234)"
+        );
+        assert!(build_version().starts_with(env!("CARGO_PKG_VERSION")));
+    }
 
     #[test]
     fn invite_roundtrip() {

@@ -20,8 +20,11 @@ use sameroot_rpc::{Fields, request};
 
 const USAGE: &str = "usage: sameroot <command>
 
+  --version                       the version of this tool
+
 node:
-  status                          node, databases, peers, state hashes
+  status                          node version, databases, peers, state hashes,
+                                  write errors
   put <path> <value> [--shared]   write (signed by this node's device key);
                                   --shared: in the shared subspace
   get <path> [--subspace <hex>|--shared]
@@ -124,15 +127,29 @@ fn rpc(req: Map) -> Result<Map, String> {
 }
 
 fn owner_key() -> Result<SecretKey, String> {
-    let path = owner_home().join("owner.key");
-    let bytes = std::fs::read(&path).map_err(|_| {
+    owner_key_at(&owner_home().join("owner.key"))
+}
+
+/// The owner key in the file at `path`. A file that the group or others can read or
+/// write is refused, as `ssh` refuses a private key.
+fn owner_key_at(path: &std::path::Path) -> Result<SecretKey, String> {
+    let mut key_file = std::fs::File::open(path).map_err(|_| {
         format!(
             "no owner key at {} — run `sameroot owner init`",
             path.display()
         )
     })?;
+    let metadata = key_file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    sameroot_seal::refuse_key_open_to_others(path, &metadata).map_err(|e| e.to_string())?;
+    let mut key_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut key_file, &mut key_bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(SecretKey::from_seed(
-        bytes.try_into().map_err(|_| "owner key is not 32 bytes")?,
+        key_bytes
+            .try_into()
+            .map_err(|_| "owner key is not 32 bytes")?,
     ))
 }
 
@@ -237,6 +254,23 @@ fn print_entry(e: &Map) {
     }
 }
 
+/// The problems that the node reports for a database in `status`, one line each: the
+/// reason it cannot write, and values whose blob has another size than their record
+/// states.
+fn database_problems(database: &Map) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(write_error) = database.text("writeError") {
+        problems.push(format!("write error: {write_error}"));
+    }
+    match database.uint("valuesWrongSize") {
+        Some(count) if count > 0 => problems.push(format!(
+            "values of the wrong size: {count} (their blobs do not match their records)"
+        )),
+        _ => {}
+    }
+    problems
+}
+
 fn run(args: Vec<String>) -> Result<(), String> {
     let mut args = args;
     let db = match args.iter().position(|a| a == "--db") {
@@ -274,8 +308,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
         return Err("--shared works only with put, get, del and list".into());
     }
     match a.as_slice() {
+        ["--version"] => println!("sameroot {}", sameroot_rpc::build_version()),
         ["status"] => {
             let r = rpc(request("status"))?;
+            println!(
+                "node      samerootd {}",
+                r.text("version")
+                    .unwrap_or("(version unknown: an older node)")
+            );
             println!("device    {}", r.text("device").unwrap_or("?"));
             println!("endpoint  {}", r.text("endpoint").unwrap_or("?"));
             let relays: Vec<_> = r
@@ -357,6 +397,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 }
                 if let Some(rules) = d.text("rules") {
                     println!("          rules: {rules}");
+                }
+                for problem in database_problems(d) {
+                    println!("          {problem}");
                 }
                 if d.uint("retired").is_some() {
                     println!("          retired: only its stub is kept");
@@ -1212,6 +1255,49 @@ mod tests {
         }
         let refusal = run_words(&["get", "notes/a", "--shared", "--subspace", "ab"]).unwrap_err();
         assert!(refusal.starts_with("usage: sameroot get"), "{refusal}");
+    }
+
+    #[test]
+    fn an_owner_key_open_to_other_users_is_refused() {
+        let dir = std::env::temp_dir().join(format!("sameroot-owner-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("owner.key");
+        std::fs::write(&path, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let refusal = owner_key_at(&path).unwrap_err();
+        assert!(refusal.contains(&path.display().to_string()), "{refusal}");
+        assert!(
+            refusal.contains(&format!("chmod 600 {}", path.display())),
+            "{refusal}"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            owner_key_at(&path).unwrap().public(),
+            SecretKey::from_seed([7; 32]).public()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(owner_key_at(&path).unwrap_err().contains("owner init"));
+    }
+
+    #[test]
+    fn status_shows_a_write_error_and_values_of_the_wrong_size_only_when_present() {
+        let mut healthy = Map::new();
+        healthy.insert("valuesWrongSize", Value::Uint(0));
+        assert!(database_problems(&healthy).is_empty());
+
+        let mut broken = Map::new();
+        broken
+            .insert("writeError", Value::Text("no certificate".into()))
+            .insert("valuesWrongSize", Value::Uint(2));
+        let problems = database_problems(&broken);
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0], "write error: no certificate");
+        assert!(problems[1].contains(": 2 "), "{}", problems[1]);
+    }
+
+    #[test]
+    fn the_version_is_printed_without_a_node() {
+        assert_eq!(run(vec!["--version".to_owned()]), Ok(()));
     }
 
     #[test]
