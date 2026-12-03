@@ -16,10 +16,15 @@ sameroot-rpc.workspace = true
 iroh.workspace = true
 iroh-blobs.workspace = true
 iroh-mdns-address-lookup.workspace = true
+mainline.workspace = true
+chacha20poly1305.workspace = true
 tokio-stream.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 getrandom.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
 
 [lints]
 workspace = true

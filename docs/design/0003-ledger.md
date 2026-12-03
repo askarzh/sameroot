@@ -336,7 +336,8 @@ inline (item 6). Nodes of the two versions don't talk: `hello` carries the versi
    `me`, at most 32, only a changed list, at most once in 10 s; two within 5 s end the
    session. A peer without `px`
    never gets `peers`, because a node of version 0.1.1 ends a session on a message that
-   it does not know.
+   it does not know. `hello` may also carry `pub: true`: the sender announces the
+   database in the public DHT (design 0005 §7.2). A node of an older version ignores it.
 
 ### 7.2 Why there are no stale walks
 

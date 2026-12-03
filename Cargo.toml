@@ -37,6 +37,8 @@ redb = "4.5.0"
 iroh = { version = "1.4.1", features = ["platform-verifier"] }
 iroh-relay = "1.4.1"
 iroh-mdns-address-lookup = "0.6.1"
+# Public discovery (design 0005 §7): BEP 44 mutable items in the Mainline DHT.
+mainline = "8.0.1"
 tokio-stream = "0.1.15"
 # Values by BLAKE3 hash: verified streaming (Bao), resumable, from any holder.
 iroh-blobs = { version = "0.104.1", default-features = false, features = ["fs-store"] }

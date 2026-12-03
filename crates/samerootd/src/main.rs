@@ -18,12 +18,16 @@
 //! State lives in `$SAMEROOT_HOME` (default `~/.sameroot`): `device.key`,
 //! `endpoint.key` (raw 32-byte keys, mode 0600 — an encrypted keystore comes
 //! later), `store.redb` (the ledger), `blobs/` (the values), `peers`, `writecerts`,
-//! and the socket `samerootd.sock`.
+//! `known` (the known peers), `public` and `pending` (public discovery), and the
+//! socket `samerootd.sock`.
 //!
 //! `SAMEROOT_RELAY` picks the relays (comma-separated URLs), or `none` for direct
-//! connections only (tests, local networks).
+//! connections only (tests, local networks). `SAMEROOT_DHT_BOOTSTRAP` replaces the
+//! entry points of the Mainline DHT (comma-separated `host:port`), and
+//! `SAMEROOT_DHT_WINDOW_SECS` shortens its window of time, for tests only.
 
 mod discovery;
+mod public;
 
 use discovery::{
     DialBackoff, DiscoverySettings, KnownPeer, KnownPeers, LocalRefusals, Source, blind_opening,
@@ -31,6 +35,10 @@ use discovery::{
 };
 use iroh::address_lookup::AddrFilter;
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use public::{
+    PublicDiscovery, PublicItem, WindowRead, WriteFailure, announced_contact, holders_named_in,
+    merged_peers,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -55,7 +63,7 @@ use sameroot_core::{
     Area, Cert, Digest, Header, Keep, Op, Path, PublicKey, SecretKey, SignedCert, SignedEntry,
     SignedForward, SignedGenesis, SignedVoid, Subspace, Void, VoidTarget, now_ms, value_hash,
 };
-use sameroot_rpc::{Fields, Invite, err, ok};
+use sameroot_rpc::{Fields, Invite, JoinInvite, err, ok};
 use sameroot_store::{Outcome, Store};
 use sameroot_sync::{Event, Exchange, OfferedPeer, Session, Values};
 use tokio::net::UnixListener;
@@ -89,6 +97,8 @@ const MAX_LOCAL_PEERS: usize = 64;
 const OFFLINE: &str = "offline (`sameroot offline off` to reconnect)";
 /// The mDNS service name: only Sameroot nodes see each other (design 0005 §6).
 const MDNS_SERVICE_NAME: &str = "sameroot";
+/// Period of the check whether a round of public discovery is due.
+const PUBLIC_DISCOVERY_TICK: Duration = Duration::from_secs(1);
 /// Period of offering each session the other peers of its database.
 const PEER_OFFER_INTERVAL: Duration = Duration::from_secs(5);
 /// How often the node looks for values it should hold and doesn't.
@@ -374,6 +384,8 @@ struct Node {
     local_refusals: Mutex<LocalRefusals>,
     /// Known peers whose dial failed lately, so that other candidates get their turn.
     known_peer_backoff: Mutex<DialBackoff>,
+    /// Public discovery through the Mainline DHT (design 0005 §7).
+    public: PublicDiscovery,
     events: mpsc::UnboundedSender<Event>,
     /// Value hashes being fetched now.
     fetching: Mutex<HashSet<Digest>>,
@@ -454,8 +466,9 @@ impl Node {
         self.store().retired(db).ok().flatten().is_some()
     }
 
-    /// What this node says about the exchange of peers in each `hello`.
-    fn exchange(&self) -> Exchange {
+    /// What this node says about discovery in each `hello` for `db`: `pub` only when
+    /// public discovery is on for `db` and its genesis is here.
+    fn exchange_for(&self, db: &Digest) -> Exchange {
         if !self.discovery.exchange {
             return Exchange::off();
         }
@@ -465,7 +478,191 @@ impl Node {
         Exchange {
             accepts_peers: true,
             contact: Some(contact_of(relay.as_deref(), &addrs)),
+            announces_publicly: self.public.is_announced(db) && self.holds_genesis(db),
         }
+    }
+
+    fn holds_genesis(&self, db: &Digest) -> bool {
+        self.store().genesis(db).ok().flatten().is_some()
+    }
+
+    /// The databases that need rounds of public discovery, each with true when the
+    /// round also writes: a database with public discovery on, whose genesis is here
+    /// and that is not retired, reads and writes; a pending join only reads. A
+    /// pending join whose genesis is here already ends.
+    fn public_discovery_work(&self) -> Vec<(Digest, bool)> {
+        let mut work: Vec<(Digest, bool)> = self
+            .public
+            .announced()
+            .into_iter()
+            .filter(|db| self.holds_genesis(db) && !self.is_retired(db))
+            .map(|db| (db, true))
+            .collect();
+        for db in self.public.pending_joins() {
+            if self.holds_genesis(&db) {
+                self.end_pending_join(&db);
+            } else if !work.iter().any(|(announced, _)| *announced == db) {
+                work.push((db, false));
+            }
+        }
+        work
+    }
+
+    fn end_pending_join(&self, db: &Digest) {
+        match self.public.end_pending_join(db) {
+            Ok(true) => log(format!(
+                "the join of {} with its id only is done",
+                &db.to_hex()[..12]
+            )),
+            Ok(false) => {}
+            Err(e) => log(format!("pending joins: {e}")),
+        }
+    }
+
+    /// One round of public discovery for `db` (design 0005 §7.2): reads the items of
+    /// this window and of the one before, keeps the holders that they name and dials
+    /// them with the blind opening, and, when `announce`, writes an item that names
+    /// this node if the item of this window does not.
+    async fn public_discovery_round(
+        self: &Arc<Self>,
+        db: Digest,
+        announce: bool,
+    ) -> Result<(), String> {
+        if self.is_offline() {
+            return Err(OFFLINE.into());
+        }
+        let window = self.public.current_window();
+        let current = self.public.read(&db, window).await?;
+        let previous = self.public.read(&db, window.saturating_sub(1)).await?;
+        self.public.note_read(db, now_ms());
+        let holders: Vec<Invite> = [current.item.as_ref(), previous.item.as_ref()]
+            .into_iter()
+            .flatten()
+            .flat_map(|item| holders_named_in(&db, item))
+            .collect();
+        let mut holder_dials = tokio::task::JoinSet::new();
+        for peer in self.learn_public_holders(&db, holders) {
+            let node = self.clone();
+            holder_dials.spawn(async move {
+                let result = node.dial_known_peer(db, &peer).await;
+                (peer.invite.endpoint, result)
+            });
+        }
+        let announced = if announce {
+            self.announce_publicly(db, window, current).await
+        } else {
+            Ok(())
+        };
+        while let Some(Ok((endpoint, result))) = holder_dials.join_next().await {
+            match result {
+                Err(e) if e != OFFLINE => log(format!(
+                    "public holder {} of {}: {e}",
+                    &endpoint[..endpoint.len().min(10)],
+                    &db.to_hex()[..12]
+                )),
+                _ => {}
+            }
+        }
+        announced
+    }
+
+    /// Keeps the holders of `db` that a public item named, as `public` when the table
+    /// does not know them, and returns the ones to dial now: no session yet, not
+    /// waiting after a failed dial, as many as the database has room for.
+    fn learn_public_holders(&self, db: &Digest, holders: Vec<Invite>) -> Vec<KnownPeer> {
+        let own_endpoint = self.endpoint.id().to_string();
+        let table = {
+            let mut known = self.known.lock().expect("known");
+            for invite in &holders {
+                known.add_if_unknown(db, invite.clone(), Source::Public, &own_endpoint);
+            }
+            if let Err(e) = known.save_if_due(now_ms()) {
+                log(format!("known peers: {e}"));
+            }
+            known.for_db(db)
+        };
+        let connected = self.peers(db);
+        let room = TARGET_SESSIONS.saturating_sub(connected.len());
+        let now = Instant::now();
+        let backoff = self.known_peer_backoff.lock().expect("known peer backoff");
+        let mut chosen: Vec<KnownPeer> = Vec::new();
+        for holder in &holders {
+            let Some(peer) = table.iter().find(|p| p.invite.endpoint == holder.endpoint) else {
+                continue;
+            };
+            if chosen.len() < room
+                && !chosen
+                    .iter()
+                    .any(|c| c.invite.endpoint == peer.invite.endpoint)
+                && !connected
+                    .iter()
+                    .any(|c| c.to_string() == peer.invite.endpoint)
+                && !backoff.is_waiting(&peer.invite.endpoint, now)
+            {
+                chosen.push(peer.clone());
+            }
+        }
+        chosen
+    }
+
+    /// Writes an item for `db` in `window` that names this node, unless the item of
+    /// the window names it already. The new item keeps the writer and the peers of the
+    /// item that it replaces, with the peers of this node that said `pub`. A write
+    /// that another write came before is tried once more, after a new read.
+    async fn announce_publicly(
+        &self,
+        db: Digest,
+        window: u64,
+        mut current: WindowRead,
+    ) -> Result<(), String> {
+        let own = *self.endpoint.id().as_bytes();
+        let mut tries_left = 2;
+        loop {
+            if current.item.as_ref().is_some_and(|item| item.names(&own)) {
+                return Ok(());
+            }
+            let addr = self.endpoint.addr();
+            let relay = addr.relay_urls().next().map(|u| u.to_string());
+            let addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+            let item = PublicItem {
+                writer: own,
+                writer_contact: Some(announced_contact(relay.as_deref(), &addrs)),
+                peers: merged_peers(current.item.as_ref(), &self.public_peers_of(&db), &own),
+            };
+            let seq = (now_ms() as i64).max(current.seq.map_or(0, |s| s.saturating_add(1)));
+            tries_left -= 1;
+            if self.is_offline() {
+                return Err(OFFLINE.into());
+            }
+            match self
+                .public
+                .write(&db, window, &item, seq, current.seq)
+                .await
+            {
+                Ok(()) => {
+                    log(format!(
+                        "announced {} in the public DHT",
+                        &db.to_hex()[..12]
+                    ));
+                    return Ok(());
+                }
+                Err(WriteFailure::Conflict) if tries_left > 0 => {
+                    current = self.public.read(&db, window).await?;
+                }
+                Err(e) => return Err(format!("write: {e}")),
+            }
+        }
+    }
+
+    /// The peers of the open sessions of `db` that said `pub`.
+    fn public_peers_of(&self, db: &Digest) -> Vec<[u8; 32]> {
+        let mut sessions = self.sessions.lock().expect("sessions");
+        sessions.retain(|(_, _, s)| s.is_open());
+        sessions
+            .iter()
+            .filter(|(d, _, s)| d == db && s.peer_announces_publicly())
+            .map(|(_, peer, _)| *peer.as_bytes())
+            .collect()
     }
 
     /// Keeps the holders of `db` that a peer named (design 0005 §5).
@@ -553,11 +750,10 @@ impl Node {
 
     /// Known peers to dial: for each database with fewer than [`TARGET_SESSIONS`]
     /// sessions, those without a session and not waiting after a failed dial, the
-    /// most recent session first.
+    /// most recent session first. Peers from the exchange or the local network count
+    /// only while that kind of discovery runs; a peer from a public item counts
+    /// always, as each dial to it is blind.
     fn known_peers_to_dial(&self) -> Vec<(Digest, KnownPeer)> {
-        if !self.discovery.exchange && !self.discovery.local {
-            return Vec::new();
-        }
         let databases = self.store().databases().unwrap_or_default();
         let mut to_dial = Vec::new();
         for db in databases {
@@ -571,6 +767,11 @@ impl Node {
             let backoff = self.known_peer_backoff.lock().expect("known peer backoff");
             let mut candidates: Vec<_> = known_of_db
                 .into_iter()
+                .filter(|p| match p.source {
+                    Source::Exchange => self.discovery.exchange,
+                    Source::Local => self.discovery.local,
+                    Source::Public => true,
+                })
                 .filter(|p| !connected.iter().any(|c| c.to_string() == p.invite.endpoint))
                 .filter(|p| !backoff.is_waiting(&p.invite.endpoint, now))
                 .collect();
@@ -581,11 +782,12 @@ impl Node {
     }
 
     /// Dials a known peer of `db` within its time limit: with the blind opening when
-    /// the local network found it (design 0005 §4), else with the plain one. A failed
+    /// the local network or a public item found it (design 0005 §4), else with the
+    /// plain one. A failed
     /// dial makes the peer wait (see [`DialBackoff`]); a dial while offline does not.
     async fn dial_known_peer(self: &Arc<Self>, db: Digest, peer: &KnownPeer) -> Result<(), String> {
         let result = match peer.source {
-            Source::Local => match endpoint_addr_of(&peer.invite) {
+            Source::Local | Source::Public => match endpoint_addr_of(&peer.invite) {
                 Ok(addr) => tokio::time::timeout(BLIND_DIAL_TIMEOUT, self.dial_blind(db, addr))
                     .await
                     .unwrap_or_else(|_| Err(NO_ANSWER.into())),
@@ -801,7 +1003,7 @@ impl Node {
         let node = self.clone();
         tokio::spawn(async move {
             let _keep = keep;
-            let exchange = node.exchange();
+            let exchange = node.exchange_for(&db);
             match sameroot_sync::run_with_exchange(
                 stream,
                 node.store.clone(),
@@ -2093,6 +2295,7 @@ impl Node {
                         .insert("valuesWrongSize", Value::Uint(wrong_size))
                         .insert("peers", Value::Array(peers))
                         .insert("known", known_by_source)
+                        .insert("public", Value::Bool(self.public.is_announced(&db)))
                         .insert(
                             "writesAs",
                             Value::Text(match subspace {
@@ -2110,6 +2313,34 @@ impl Node {
                     dbs.push(Value::Map(m));
                 }
                 out.insert("databases", Value::Array(dbs));
+                let pending_joins = self
+                    .public
+                    .pending_joins()
+                    .into_iter()
+                    .map(|db| {
+                        let mut pending = Map::new();
+                        pending
+                            .insert("db", Value::Text(db.to_hex()))
+                            .insert_opt("lastRead", self.public.last_read_ms(&db).map(Value::Uint));
+                        Value::Map(pending)
+                    })
+                    .collect();
+                out.insert("pendingJoins", Value::Array(pending_joins));
+            }
+            "discover" => {
+                let db = self.resolve_db(&req)?;
+                if let Some(on) = req.flag("public") {
+                    self.public
+                        .set_announced(db, on)
+                        .map_err(|e| e.to_string())?;
+                    log(format!(
+                        "public discovery of {}: {}",
+                        &db.to_hex()[..12],
+                        if on { "on" } else { "off" }
+                    ));
+                }
+                out.insert("db", Value::Text(db.to_hex()))
+                    .insert("public", Value::Bool(self.public.is_announced(&db)));
             }
             "db.add" => {
                 let g = SignedGenesis::decode(req.bytes("genesis").ok_or("genesis missing")?)
@@ -2168,6 +2399,14 @@ impl Node {
                 out.insert("db", Value::Text(db.to_hex()))
                     .insert("peers", Value::Array(known));
             }
+            "invite" if req.flag("public") == Some(true) => {
+                let db = self.resolve_db(&req)?;
+                out.insert(
+                    "invite",
+                    Value::Text(Invite::render_database_only(&db.to_hex())),
+                )
+                .insert("public", Value::Bool(self.public.is_announced(&db)));
+            }
             "invite" => {
                 let db = self.resolve_db(&req)?;
                 let addr = self.endpoint.addr();
@@ -2180,7 +2419,25 @@ impl Node {
                 out.insert("invite", Value::Text(invite.render()));
             }
             "join" => {
-                let invite = Invite::parse(req.text("invite").ok_or("invite missing")?)?;
+                let invite = match JoinInvite::parse(req.text("invite").ok_or("invite missing")?)? {
+                    JoinInvite::ThroughPeer(invite) => invite,
+                    JoinInvite::DatabaseOnly { db: hex } => {
+                        let db = Digest::from_hex(&hex).ok_or("invite: bad database id")?;
+                        if self.holds_genesis(&db) {
+                            return Err(format!("this node holds {} already", &hex[..12]));
+                        }
+                        self.public
+                            .add_pending_join(db)
+                            .map_err(|e| e.to_string())?;
+                        log(format!(
+                            "joining {} with its id only: looking for holders in the public DHT",
+                            &hex[..12]
+                        ));
+                        out.insert("db", Value::Text(hex))
+                            .insert("pending", Value::Bool(true));
+                        return Ok(out);
+                    }
+                };
                 let db = Digest::from_hex(&invite.db).ok_or("invite: bad database id")?;
                 add_pair(
                     &self.home.join("peers"),
@@ -2889,6 +3146,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             unknown_discovery_words.join(", ")
         ));
     }
+    let public = PublicDiscovery::load(
+        &home,
+        public::window_secs_from_env_value(
+            std::env::var("SAMEROOT_DHT_WINDOW_SECS").ok().as_deref(),
+        ),
+        public::bootstrap_from_env_value(std::env::var("SAMEROOT_DHT_BOOTSTRAP").ok().as_deref()),
+    );
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let node = Arc::new(Node {
         home: home.clone(),
@@ -2905,6 +3169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         local_peers: Mutex::new(HashMap::new()),
         local_refusals: Mutex::new(LocalRefusals::default()),
         known_peer_backoff: Mutex::new(DialBackoff::default()),
+        public,
         events: events_tx,
         fetching: Mutex::new(HashSet::new()),
         held,
@@ -2963,6 +3228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::Added { db, id } => n.push(&db, vec![id]),
                 Event::Joined(db) => {
                     log(format!("joined database {}", &db.to_hex()[..12]));
+                    n.end_pending_join(&db);
                     // Perhaps the successor of a database here.
                     let n = n.clone();
                     tokio::spawn(async move { n.check_successions().await });
@@ -3036,6 +3302,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tick.tick().await;
             n.exchange_peers_and_note_sessions();
+        }
+    });
+
+    let n = node.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(PUBLIC_DISCOVERY_TICK) => {}
+                _ = n.public.wake.notified() => {}
+            }
+            if n.is_offline() {
+                continue;
+            }
+            let work = n.public_discovery_work();
+            let needed: Vec<Digest> = work.iter().map(|(db, _)| *db).collect();
+            n.public.keep_schedule_of(&needed);
+            if work.is_empty() {
+                n.public.stop_client().await;
+                continue;
+            }
+            let now = Instant::now();
+            for (db, announce) in work {
+                if !n.public.start_round_if_due(db, now) {
+                    continue;
+                }
+                let node = n.clone();
+                tokio::spawn(async move {
+                    let result = node.public_discovery_round(db, announce).await;
+                    match &result {
+                        Err(e) if e != OFFLINE => {
+                            log(format!("public discovery of {}: {e}", &db.to_hex()[..12]))
+                        }
+                        _ => {}
+                    }
+                    node.public.end_round(db, result.is_ok());
+                });
+            }
         }
     });
 

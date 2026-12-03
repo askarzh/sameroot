@@ -80,7 +80,7 @@ minutes before the next dial, then 10, and so on up to 1 hour, so that the other
 peers get their turn. A dial that succeeds ends the wait.
 
 ```bash
-sameroot status        # a line "known: invite 1, exchange 2" under each database
+sameroot status        # a line "known: invite 1, exchange 2 · public discovery off"
 sameroot peers         # the known holders, how each was found, the last session
 ```
 
@@ -99,6 +99,63 @@ database never learns its id. A node that refuses the opening, gives a wrong rep
 does not answer in 15 s is tried again for that database after 10 minutes. A known peer
 from the local network is also dialled again with the blind opening. Many container,
 virtual-machine and office networks do not pass multicast; there `local` finds nothing.
+
+### Public discovery
+
+Public discovery finds the holders of a database through the BitTorrent Mainline DHT
+(design 0005 §7). It is off by default. You turn it on for one database on one node:
+
+```bash
+sameroot discover public on      # announce the database and look for its holders
+sameroot discover public off     # stop (the default)
+sameroot invite --public         # sameroot:join?v=1&db=<id>: the database id only
+```
+
+With public discovery on, the node does these steps at once, when you turn it on or the
+node starts, and then one time in each window of 10 minutes, at a random time in the
+first half of the window:
+
+1. It reads the items of the database for this window and for the window before.
+2. It adds each holder that an item names to its known peers as `public`, and it dials
+   the holder with the blind opening.
+3. When the item of this window does not name the node, the node writes a new item.
+   The new item names the node with its relay and at most 4 direct addresses. It also
+   keeps the holders that the old item named, and it adds the peers of this node that
+   announce the database too.
+
+A node with the database id only joins through the holders that announce it:
+
+```bash
+sameroot join 'sameroot:join?v=1&db=<id>'
+```
+
+The node keeps a pending join in the file `pending` of its home. It reads the DHT for
+the database at once and then one time in each window, and it dials each holder that it
+finds with the blind opening. The first session brings the genesis. A pending join only
+reads: it writes nothing. `sameroot status` shows a `joining` line with the time of the
+last read. After the join, public discovery stays off for the database until you turn
+it on.
+
+What is announced, and to whom:
+- The DHT sees the IP address of a node that reads or writes, and the key of the item.
+  The key changes in each window and does not give the database id.
+- The value of an item is sealed with a key from the database id. A party with the
+  database id reads the endpoint ids of the holders that announce, and the relay and
+  direct addresses of the writer of each item.
+- A node is named in an item only when it turned public discovery on for the database.
+- A party with the database id can also write an item. The cost is dials that fail, or
+  no discovery in that window: nodes that know each other continue to sync.
+
+The node starts its DHT client only while a database has public discovery on or a
+join waits. It never reads or writes the DHT while `sameroot offline on` is on. A setting
+takes effect in `hello` for new sessions only.
+
+The client starts from the entry points of the crate `mainline`:
+`router.bittorrent.com`, `dht.transmissionbt.com`, `dht.libtorrent.org` and
+`relay.pkarr.org`. `SAMEROOT_DHT_BOOTSTRAP` replaces them with your own list of
+`host:port`. The DHT gives endpoint ids. A node finds the addresses of an id through
+the address lookup of iroh (n0's DNS server), so an id-only holder is reachable only
+while relays are on.
 
 ### Working offline
 
@@ -267,6 +324,8 @@ Limits of this first version:
 | `SAMEROOT_OWNER_HOME` | `sameroot owner …` | The owner key's home (default `~/.sameroot-owner`) |
 | `SAMEROOT_RELAY` | `samerootd` | Relays: unset (n0's), URLs, or `none` |
 | `SAMEROOT_DISCOVERY` | `samerootd` | Which discovery runs: unset (`exchange,local`), a list, or `none` |
+| `SAMEROOT_DHT_BOOTSTRAP` | `samerootd` | Entry points of the Mainline DHT for public discovery: a comma list of `host:port` (default: the crate's four public nodes) |
+| `SAMEROOT_DHT_WINDOW_SECS` | `samerootd` | For tests only: the length of a window of public discovery (default 600) |
 | `SAMEROOT_BLOB_GC_SECS` | `samerootd` | How often the blob store collects values no put that counts refers to (default 3600; only once a database was retired). Values of voided, negated or expired puts are never fetched |
 | `SAMEROOT_DB` | `sameroot-mcp` | The database id or a prefix |
 | `SAMEROOT_AGENT` | `sameroot-mcp` | The agent's name, for a key of its own |
