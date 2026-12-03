@@ -10,7 +10,9 @@
 //!    (design 0005 §5): `px` (the sender reads `peers`), `me` (how to reach the
 //!    sender, opaque to this crate), and `pub` (the sender announces this database
 //!    in the public DHT, design 0005 §7.2). A session that gets no `hello` within
-//!    [`HELLO_TIMEOUT`] ends with an error.
+//!    [`HELLO_TIMEOUT`] ends with an error. A side that still needs the genesis ends
+//!    the session with an error when the genesis does not come within
+//!    [`GENESIS_TIMEOUT`] after `hello`, so that the session does not hold a slot.
 //! 2. `root` both ways: the ledger root and record count; again when the root
 //!    changes, at most once per second.
 //! 3. A side whose root differs from the peer's **pulls**: `getNodes` by nibble path
@@ -93,6 +95,9 @@ pub const PEERS_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_CONTACT_BYTES: usize = 1024;
 /// How long a session waits for the peer's `hello` before it ends with an error.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a session that lacks the genesis waits for it after `hello` before it
+/// ends with an error. A holder sends the genesis right after its `hello`.
+pub const GENESIS_TIMEOUT: Duration = HELLO_TIMEOUT;
 
 /// What a session tells its peer about the exchange of peers (design 0005 §5).
 #[derive(Clone, Debug, Default)]
@@ -526,7 +531,8 @@ impl State {
     }
 
     /// The peer serves only the stub of a retired database: admit its forwards
-    /// (after its genesis, if this side lacks it), then the session ends.
+    /// (after its genesis, if this side lacks it and it comes within
+    /// [`GENESIS_TIMEOUT`]), then the session ends.
     async fn take_stub(
         &mut self,
         forwards: &[Value],
@@ -535,9 +541,9 @@ impl State {
         in_rx: &mut mpsc::Receiver<Result<Value>>,
     ) -> Result<()> {
         if !have_genesis {
-            let f = in_rx
-                .recv()
+            let f = tokio::time::timeout(GENESIS_TIMEOUT, in_rx.recv())
                 .await
+                .map_err(|_| protocol("no genesis in time"))?
                 .ok_or_else(|| protocol("closed before the genesis"))??;
             let Value::Map(m) = f else {
                 return Err(protocol("frame is not a map"));
@@ -1160,6 +1166,7 @@ async fn session<V: Values>(
         return st.take_stub(fs, have_genesis, events, in_rx).await;
     }
     let mut ready_to_sync = have_genesis;
+    let genesis_deadline = (!have_genesis).then(|| tokio::time::Instant::now() + GENESIS_TIMEOUT);
     let mut in_sync_at: Option<Digest> = None;
     if ready_to_sync {
         send(st.root_msg()?)?;
@@ -1195,6 +1202,9 @@ async fn session<V: Values>(
             _ = async { tokio::time::sleep_until(flush_at.expect("guarded")).await }, if flush_at.is_some() => {
                 if let Some(r) = st.root_if_due()? { send(r)?; }
                 continue;
+            }
+            _ = async { tokio::time::sleep_until(genesis_deadline.expect("guarded")).await }, if !ready_to_sync && genesis_deadline.is_some() => {
+                return Err(protocol("no genesis in time"));
             }
             _ = tick.tick() => {
                 ticks += 1;

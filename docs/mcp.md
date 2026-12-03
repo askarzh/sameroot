@@ -101,11 +101,14 @@ the memory seals what it stores (`crates/sameroot-seal`).
   `0x01 ‖ key (32)` for the subspace of a key.
 - **Bound to the subspace:** the memory seals for the subspace that the write goes to:
   `shared` with `SAMEROOT_SUBSPACE=shared`, otherwise the subspace that the node writes
-  in (`writesAs` in its `status`). It opens a value with the subspace of its entry. A
-  sealed value copied to the same path in another subspace of the chain doesn't open,
-  so nobody can make a value look as if its writer put it there. If the node reports
-  another subspace for a write than the memory sealed for (for example, a certificate
-  was added since), the memory seals the value again and writes it again.
+  in. The memory asks the node for that subspace before each sealed write
+  (`write.subspace`; a node without that request gives `writesAs` in its `status`), so
+  a certificate added since the last write is already in the first commit. It opens a
+  value with the subspace of its entry. A sealed value copied to the same path in
+  another subspace of the chain doesn't open, so nobody can make a value look as if its
+  writer put it there. If the node reports another subspace for a write than the memory
+  sealed for (a change between the question and the write), the memory seals the value
+  again and writes it again.
 - **Version 1:** values written before version 2 start with `"SRS1"`, and their
   associated data has no subspace. They still open, with the origin and the path only.
   The memory writes version 2 only.

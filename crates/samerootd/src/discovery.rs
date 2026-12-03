@@ -28,10 +28,18 @@ pub const MAX_CONTACT_ADDRESSES: usize = 16;
 pub const MAX_CONTACT_RELAY_LENGTH: usize = 256;
 /// How long a known peer is skipped after its first failed dial.
 pub const FIRST_DIAL_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// How long a holder that a public item named for a waiting join is skipped after its
+/// first failed dial: as short as the first wait between the reads of the join, so
+/// that a holder that comes online soon is not skipped for minutes.
+pub const WAITING_JOIN_FIRST_DIAL_BACKOFF: Duration = Duration::from_secs(15);
 /// The longest time a known peer is skipped after failed dials.
 pub const MAX_DIAL_BACKOFF: Duration = Duration::from_secs(3600);
-/// Most endpoints that the dial back-off remembers; above it, the expired ones go.
+/// Most pairs of database and endpoint that the dial back-off remembers; above it,
+/// the expired ones go, then the one whose wait ends first.
 pub const MAX_DIAL_BACKOFF_ENTRIES: usize = 4096;
+/// How many windows of public discovery a known peer from a public item may stay
+/// without a session; then it goes, so that a false contact is not dialled forever.
+pub const UNVERIFIED_PUBLIC_PEER_WINDOWS: u32 = 3;
 
 /// Which kinds of discovery run (`SAMEROOT_DISCOVERY`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,43 +139,65 @@ pub fn offer_in_normal_form(db: &Digest, peer: &OfferedPeer) -> Option<OfferedPe
     })
 }
 
-/// Known peers whose dial failed: each is skipped for a time that starts at
-/// [`FIRST_DIAL_BACKOFF`] and doubles with each failure up to [`MAX_DIAL_BACKOFF`],
-/// so that other candidates get their turn. A dial that succeeds clears it.
+/// Known peers whose dial failed, for each database: each is skipped for a time that
+/// starts at a first wait (usually [`FIRST_DIAL_BACKOFF`]) and doubles with each
+/// failure up to [`MAX_DIAL_BACKOFF`], so that other candidates get their turn. A
+/// failure for one database does not skip the endpoint for another. A dial that
+/// succeeds clears it.
 #[derive(Default)]
 pub struct DialBackoff {
-    failures_by_endpoint: HashMap<String, (u32, Instant)>,
+    failures_by_peer: HashMap<(Digest, String), (u32, Instant)>,
 }
 
 impl DialBackoff {
-    /// True while `endpoint` is skipped.
-    pub fn is_waiting(&self, endpoint: &str, now: Instant) -> bool {
-        self.failures_by_endpoint
-            .get(endpoint)
+    /// True while `endpoint` is skipped for `db`.
+    pub fn is_waiting(&self, db: &Digest, endpoint: &str, now: Instant) -> bool {
+        self.failures_by_peer
+            .get(&(*db, endpoint.to_owned()))
             .is_some_and(|(_, retry_at)| now < *retry_at)
     }
 
-    /// Notes a failed dial of `endpoint` at `now`.
-    pub fn record_failure(&mut self, endpoint: &str, now: Instant) {
-        if self.failures_by_endpoint.len() >= MAX_DIAL_BACKOFF_ENTRIES {
-            self.failures_by_endpoint
+    /// Notes a failed dial of `endpoint` for `db` at `now`. The wait is `first_wait`
+    /// after the first failure and doubles with each further one. At
+    /// [`MAX_DIAL_BACKOFF_ENTRIES`], the expired entries go, and then the entry whose
+    /// wait ends first.
+    pub fn record_failure(
+        &mut self,
+        db: &Digest,
+        endpoint: &str,
+        now: Instant,
+        first_wait: Duration,
+    ) {
+        let key = (*db, endpoint.to_owned());
+        if !self.failures_by_peer.contains_key(&key)
+            && self.failures_by_peer.len() >= MAX_DIAL_BACKOFF_ENTRIES
+        {
+            self.failures_by_peer
                 .retain(|_, (_, retry_at)| now < *retry_at);
+            if self.failures_by_peer.len() >= MAX_DIAL_BACKOFF_ENTRIES
+                && let Some(earliest) = self
+                    .failures_by_peer
+                    .iter()
+                    .min_by_key(|(_, (_, retry_at))| *retry_at)
+                    .map(|(peer, _)| peer.clone())
+            {
+                self.failures_by_peer.remove(&earliest);
+            }
         }
         let failures = self
-            .failures_by_endpoint
-            .get(endpoint)
+            .failures_by_peer
+            .get(&key)
             .map_or(0, |(count, _)| *count)
             .saturating_add(1);
-        let wait = FIRST_DIAL_BACKOFF
+        let wait = first_wait
             .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1).min(16)))
             .min(MAX_DIAL_BACKOFF);
-        self.failures_by_endpoint
-            .insert(endpoint.to_owned(), (failures, now + wait));
+        self.failures_by_peer.insert(key, (failures, now + wait));
     }
 
-    /// Notes a dial of `endpoint` that succeeded.
-    pub fn record_success(&mut self, endpoint: &str) {
-        self.failures_by_endpoint.remove(endpoint);
+    /// Notes a dial of `endpoint` for `db` that succeeded.
+    pub fn record_success(&mut self, db: &Digest, endpoint: &str) {
+        self.failures_by_peer.remove(&(*db, endpoint.to_owned()));
     }
 }
 
@@ -285,6 +315,10 @@ pub struct KnownPeer {
 pub struct KnownPeers {
     path: PathBuf,
     by_database: BTreeMap<String, Vec<KnownPeer>>,
+    /// When each peer from a public item that never had a session came into the
+    /// table (unix ms), by database and endpoint: kept in memory only, so a restart
+    /// gives such a peer a new period.
+    unverified_public_since_ms: HashMap<(String, String), u64>,
     entries_changed: bool,
     times_changed: bool,
     saved_at_ms: u64,
@@ -292,6 +326,8 @@ pub struct KnownPeers {
 
 impl KnownPeers {
     /// Reads the table; a missing file is an empty table, and bad lines are skipped.
+    /// A peer from a public item that never had a session starts a new period of
+    /// [`KnownPeers::forget_unverified_public`] now.
     pub fn load(path: PathBuf) -> KnownPeers {
         let mut by_database: BTreeMap<String, Vec<KnownPeer>> = BTreeMap::new();
         for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
@@ -320,9 +356,20 @@ impl KnownPeers {
                     last_session_ms,
                 });
         }
+        let loaded_at_ms = sameroot_core::now_ms();
+        let unverified_public_since_ms = by_database
+            .iter()
+            .flat_map(|(db, peers)| {
+                peers
+                    .iter()
+                    .filter(|peer| peer.source == Source::Public && peer.last_session_ms == 0)
+                    .map(move |peer| ((db.clone(), peer.invite.endpoint.clone()), loaded_at_ms))
+            })
+            .collect();
         KnownPeers {
             path,
             by_database,
+            unverified_public_since_ms,
             entries_changed: false,
             times_changed: false,
             saved_at_ms: 0,
@@ -357,7 +404,15 @@ impl KnownPeers {
                 .min_by_key(|(_, p)| p.last_session_ms)
                 .map(|(i, _)| i)
         {
-            peers.remove(oldest);
+            let removed = peers.remove(oldest);
+            self.unverified_public_since_ms
+                .remove(&(db.to_hex(), removed.invite.endpoint));
+        }
+        if source == Source::Public {
+            self.unverified_public_since_ms.insert(
+                (db.to_hex(), invite.endpoint.clone()),
+                sameroot_core::now_ms(),
+            );
         }
         peers.push(KnownPeer {
             invite,
@@ -368,21 +423,65 @@ impl KnownPeers {
         true
     }
 
-    /// Adds a peer of `db` only when the table has no entry for its endpoint: the
-    /// item that named it is not signed by that peer, so it never replaces a
-    /// contact. Returns true when the table changed.
-    pub fn add_if_unknown(
+    /// Adds a holder of `db` that a public item named, as `public`. The item is not
+    /// signed by that holder, so it never replaces a contact with a relay or an
+    /// address. It replaces only a stored contact with the endpoint id only, and only
+    /// with one that has a relay or an address. Returns true when the table changed.
+    pub fn add_from_public_item(
         &mut self,
         db: &Digest,
         invite: Invite,
-        source: Source,
         own_endpoint: &str,
     ) -> bool {
-        let already_known = self
-            .by_database
-            .get(&db.to_hex())
-            .is_some_and(|peers| peers.iter().any(|p| p.invite.endpoint == invite.endpoint));
-        !already_known && self.add(db, invite, source, own_endpoint)
+        let gives_a_route = invite.relay.is_some() || !invite.addrs.is_empty();
+        let stored = self.by_database.get_mut(&db.to_hex()).and_then(|peers| {
+            peers
+                .iter_mut()
+                .find(|p| p.invite.endpoint == invite.endpoint)
+        });
+        match stored {
+            None => self.add(db, invite, Source::Public, own_endpoint),
+            Some(known) => {
+                let stored_is_id_only =
+                    known.invite.relay.is_none() && known.invite.addrs.is_empty();
+                if !stored_is_id_only || !gives_a_route || invite.db != db.to_hex() {
+                    return false;
+                }
+                known.invite = invite;
+                self.entries_changed = true;
+                true
+            }
+        }
+    }
+
+    /// Removes each peer from a public item that had no session within `lifetime`
+    /// after it came into the table, as of `now_ms`. Returns how many went.
+    pub fn forget_unverified_public(&mut self, now_ms: u64, lifetime: Duration) -> usize {
+        let lifetime_ms = lifetime.as_millis() as u64;
+        let expired: Vec<(String, String)> = self
+            .unverified_public_since_ms
+            .iter()
+            .filter(|(_, since)| now_ms.saturating_sub(**since) >= lifetime_ms)
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        let mut forgotten = 0;
+        for (db, endpoint) in expired {
+            self.unverified_public_since_ms
+                .remove(&(db.clone(), endpoint.clone()));
+            if let Some(peers) = self.by_database.get_mut(&db) {
+                let before = peers.len();
+                peers.retain(|p| {
+                    !(p.invite.endpoint == endpoint
+                        && p.source == Source::Public
+                        && p.last_session_ms == 0)
+                });
+                forgotten += before - peers.len();
+            }
+        }
+        if forgotten > 0 {
+            self.entries_changed = true;
+        }
+        forgotten
     }
 
     /// Stores the contact that a known peer of `db` said itself, in a session with
@@ -399,8 +498,13 @@ impl KnownPeers {
         }
     }
 
-    /// Notes a session with a known peer of `db` now.
+    /// Notes a session with a known peer of `db` now. A peer from a public item that
+    /// gets a session no longer expires.
     pub fn mark_session(&mut self, db: &Digest, endpoint: &str, now_ms: u64) {
+        if now_ms > 0 {
+            self.unverified_public_since_ms
+                .remove(&(db.to_hex(), endpoint.to_owned()));
+        }
         if let Some(known) = self
             .by_database
             .get_mut(&db.to_hex())
@@ -548,7 +652,10 @@ mod tests {
         table.add(&db, named.clone(), Source::Exchange, "");
         let mut id_only = named.clone();
         id_only.addrs.clear();
-        assert!(!table.add_if_unknown(&db, id_only.clone(), Source::Public, ""));
+        assert!(!table.add_from_public_item(&db, id_only.clone(), ""));
+        let mut other_route = named.clone();
+        other_route.addrs = vec!["192.0.2.9:9".to_owned()];
+        assert!(!table.add_from_public_item(&db, other_route, ""));
         assert_eq!(
             table.for_db(&db),
             vec![KnownPeer {
@@ -558,10 +665,65 @@ mod tests {
             }]
         );
         let newcomer = invite(&db, 17);
-        assert!(table.add_if_unknown(&db, newcomer.clone(), Source::Public, ""));
+        assert!(table.add_from_public_item(&db, newcomer.clone(), ""));
         assert_eq!(table.for_db(&db)[1].source, Source::Public);
         let own = invite(&db, 18);
-        assert!(!table.add_if_unknown(&db, own.clone(), Source::Public, &own.endpoint));
+        assert!(!table.add_from_public_item(&db, own.clone(), &own.endpoint));
+    }
+
+    #[test]
+    fn a_public_contact_replaces_a_stored_contact_with_the_id_only() {
+        let db = database(50);
+        let mut table = KnownPeers::load(table_path("id-only"));
+        let with_route = invite(&db, 51);
+        let mut id_only = with_route.clone();
+        id_only.addrs.clear();
+        assert!(table.add_from_public_item(&db, id_only.clone(), ""));
+        assert!(!table.add_from_public_item(&db, id_only.clone(), ""));
+        assert!(table.add_from_public_item(&db, with_route.clone(), ""));
+        assert_eq!(table.for_db(&db)[0].invite, with_route);
+        assert!(!table.add_from_public_item(&db, id_only, ""));
+        assert_eq!(table.for_db(&db)[0].invite, with_route);
+        assert_eq!(table.for_db(&db).len(), 1);
+    }
+
+    #[test]
+    fn a_public_peer_without_a_session_expires_and_one_with_a_session_stays() {
+        let db = database(52);
+        let lifetime = Duration::from_secs(30 * 60);
+        let path = table_path("expiry");
+        let mut table = KnownPeers::load(path.clone());
+        let (unverified, verified, from_exchange) =
+            (invite(&db, 53), invite(&db, 54), invite(&db, 55));
+        table.add_from_public_item(&db, unverified.clone(), "");
+        table.add_from_public_item(&db, verified.clone(), "");
+        table.add(&db, from_exchange.clone(), Source::Exchange, "");
+        table.mark_session(&db, &verified.endpoint, 1_000);
+        let now = sameroot_core::now_ms();
+        assert_eq!(table.forget_unverified_public(now, lifetime), 0);
+        let after_lifetime = now + lifetime.as_millis() as u64 + 1_000;
+        assert_eq!(table.forget_unverified_public(after_lifetime, lifetime), 1);
+        let endpoints: Vec<String> = table
+            .for_db(&db)
+            .into_iter()
+            .map(|p| p.invite.endpoint)
+            .collect();
+        assert_eq!(endpoints, vec![verified.endpoint, from_exchange.endpoint]);
+        assert_eq!(table.forget_unverified_public(after_lifetime, lifetime), 0);
+
+        table.add_from_public_item(&db, unverified.clone(), "");
+        table.save_if_due(after_lifetime).unwrap();
+        let mut reloaded = KnownPeers::load(path);
+        assert_eq!(reloaded.for_db(&db).len(), 3);
+        assert_eq!(
+            reloaded.forget_unverified_public(sameroot_core::now_ms() + 1, lifetime),
+            0,
+            "a reload starts a new period"
+        );
+        assert_eq!(
+            reloaded.forget_unverified_public(after_lifetime + 10_000_000, lifetime),
+            1
+        );
     }
 
     #[test]
@@ -717,22 +879,72 @@ mod tests {
     #[test]
     fn a_failed_dial_waits_longer_each_time_and_success_clears_it() {
         let start = Instant::now();
+        let db = database(60);
         let mut backoff = DialBackoff::default();
-        assert!(!backoff.is_waiting("a", start));
-        backoff.record_failure("a", start);
-        assert!(backoff.is_waiting("a", start + FIRST_DIAL_BACKOFF - Duration::from_secs(1)));
-        assert!(!backoff.is_waiting("a", start + FIRST_DIAL_BACKOFF));
-        assert!(!backoff.is_waiting("b", start));
-        backoff.record_failure("a", start);
-        assert!(backoff.is_waiting("a", start + FIRST_DIAL_BACKOFF));
-        assert!(!backoff.is_waiting("a", start + 2 * FIRST_DIAL_BACKOFF));
+        assert!(!backoff.is_waiting(&db, "a", start));
+        backoff.record_failure(&db, "a", start, FIRST_DIAL_BACKOFF);
+        assert!(backoff.is_waiting(
+            &db,
+            "a",
+            start + FIRST_DIAL_BACKOFF - Duration::from_secs(1)
+        ));
+        assert!(!backoff.is_waiting(&db, "a", start + FIRST_DIAL_BACKOFF));
+        assert!(!backoff.is_waiting(&db, "b", start));
+        backoff.record_failure(&db, "a", start, FIRST_DIAL_BACKOFF);
+        assert!(backoff.is_waiting(&db, "a", start + FIRST_DIAL_BACKOFF));
+        assert!(!backoff.is_waiting(&db, "a", start + 2 * FIRST_DIAL_BACKOFF));
         for _ in 0..40 {
-            backoff.record_failure("a", start);
+            backoff.record_failure(&db, "a", start, FIRST_DIAL_BACKOFF);
         }
-        assert!(backoff.is_waiting("a", start + MAX_DIAL_BACKOFF - Duration::from_secs(1)));
-        assert!(!backoff.is_waiting("a", start + MAX_DIAL_BACKOFF));
-        backoff.record_success("a");
-        assert!(!backoff.is_waiting("a", start));
+        assert!(backoff.is_waiting(&db, "a", start + MAX_DIAL_BACKOFF - Duration::from_secs(1)));
+        assert!(!backoff.is_waiting(&db, "a", start + MAX_DIAL_BACKOFF));
+        backoff.record_success(&db, "a");
+        assert!(!backoff.is_waiting(&db, "a", start));
+    }
+
+    #[test]
+    fn a_failed_dial_for_one_database_does_not_skip_the_endpoint_for_another() {
+        let start = Instant::now();
+        let (db, other_db) = (database(61), database(62));
+        let mut backoff = DialBackoff::default();
+        backoff.record_failure(&db, "a", start, FIRST_DIAL_BACKOFF);
+        assert!(backoff.is_waiting(&db, "a", start));
+        assert!(!backoff.is_waiting(&other_db, "a", start));
+        backoff.record_success(&other_db, "a");
+        assert!(backoff.is_waiting(&db, "a", start));
+    }
+
+    #[test]
+    fn a_holder_of_a_waiting_join_waits_15_s_and_then_twice_as_long() {
+        let start = Instant::now();
+        let db = database(63);
+        let mut backoff = DialBackoff::default();
+        backoff.record_failure(&db, "a", start, WAITING_JOIN_FIRST_DIAL_BACKOFF);
+        assert!(backoff.is_waiting(&db, "a", start + Duration::from_secs(14)));
+        assert!(!backoff.is_waiting(&db, "a", start + Duration::from_secs(15)));
+        backoff.record_failure(&db, "a", start, WAITING_JOIN_FIRST_DIAL_BACKOFF);
+        assert!(backoff.is_waiting(&db, "a", start + Duration::from_secs(29)));
+        assert!(!backoff.is_waiting(&db, "a", start + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_full_back_off_drops_the_entry_whose_wait_ends_first() {
+        let start = Instant::now();
+        let db = database(64);
+        let mut backoff = DialBackoff::default();
+        backoff.record_failure(&db, "earliest", start, Duration::from_secs(1));
+        for index in 1..MAX_DIAL_BACKOFF_ENTRIES {
+            backoff.record_failure(&db, &format!("peer {index}"), start, FIRST_DIAL_BACKOFF);
+        }
+        assert_eq!(backoff.failures_by_peer.len(), MAX_DIAL_BACKOFF_ENTRIES);
+        backoff.record_failure(&db, "newcomer", start, FIRST_DIAL_BACKOFF);
+        assert_eq!(backoff.failures_by_peer.len(), MAX_DIAL_BACKOFF_ENTRIES);
+        assert!(!backoff.is_waiting(&db, "earliest", start));
+        assert!(backoff.is_waiting(&db, "newcomer", start));
+        assert!(backoff.is_waiting(&db, "peer 1", start));
+        backoff.record_failure(&db, "peer 1", start, FIRST_DIAL_BACKOFF);
+        assert_eq!(backoff.failures_by_peer.len(), MAX_DIAL_BACKOFF_ENTRIES);
+        assert!(backoff.is_waiting(&db, "newcomer", start));
     }
 
     #[test]

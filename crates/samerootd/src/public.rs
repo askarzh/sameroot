@@ -260,14 +260,25 @@ pub struct DatabaseSet {
 }
 
 impl DatabaseSet {
-    /// Reads the set; a missing file is an empty set, and bad lines are skipped.
-    pub fn load(path: PathBuf) -> DatabaseSet {
-        let ids = std::fs::read_to_string(&path)
-            .unwrap_or_default()
+    /// Reads the set; a missing file is an empty set, and bad lines are skipped. Any
+    /// other read error is an error, so that a later save cannot drop the ids of a
+    /// file that this node could not read.
+    pub fn load(path: PathBuf) -> std::io::Result<DatabaseSet> {
+        let body = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", path.display()),
+                ));
+            }
+        };
+        let ids = body
             .lines()
             .filter_map(|line| Digest::from_hex(line.trim()))
             .collect();
-        DatabaseSet { path, ids }
+        Ok(DatabaseSet { path, ids })
     }
 
     /// True when `db` is in the set.
@@ -280,26 +291,25 @@ impl DatabaseSet {
         self.ids.iter().copied().collect()
     }
 
-    /// Puts `db` in the set (`member`) or takes it out, and writes the file when the
-    /// set changed. Returns true when the set changed.
+    /// Puts `db` in the set (`member`) or takes it out. When the set changes, it
+    /// writes the file first and changes the set in memory only after the write
+    /// succeeded. Returns true when the set changed.
     pub fn set(&mut self, db: Digest, member: bool) -> std::io::Result<bool> {
+        let mut changed_ids = self.ids.clone();
         let changed = if member {
-            self.ids.insert(db)
+            changed_ids.insert(db)
         } else {
-            self.ids.remove(&db)
+            changed_ids.remove(&db)
         };
         if changed {
-            self.save()?;
+            self.save(&changed_ids)?;
+            self.ids = changed_ids;
         }
         Ok(changed)
     }
 
-    fn save(&self) -> std::io::Result<()> {
-        let body: String = self
-            .ids
-            .iter()
-            .map(|id| format!("{}\n", id.to_hex()))
-            .collect();
+    fn save(&self, ids: &BTreeSet<Digest>) -> std::io::Result<()> {
+        let body: String = ids.iter().map(|id| format!("{}\n", id.to_hex())).collect();
         let aside = self.path.with_extension("tmp");
         {
             let mut file = std::fs::File::create(&aside)?;
@@ -357,11 +367,16 @@ pub struct PublicDiscovery {
 
 impl PublicDiscovery {
     /// Loads the files from `home`. `window_secs` is the length of a window;
-    /// `bootstrap` replaces the entry points of the crate when it is set.
-    pub fn load(home: &std::path::Path, window_secs: u64, bootstrap: Option<Vec<String>>) -> Self {
-        PublicDiscovery {
-            announced: Mutex::new(DatabaseSet::load(home.join("public"))),
-            pending_joins: Mutex::new(DatabaseSet::load(home.join("pending"))),
+    /// `bootstrap` replaces the entry points of the crate when it is set. A file that
+    /// exists but cannot be read is an error.
+    pub fn load(
+        home: &std::path::Path,
+        window_secs: u64,
+        bootstrap: Option<Vec<String>>,
+    ) -> std::io::Result<Self> {
+        Ok(PublicDiscovery {
+            announced: Mutex::new(DatabaseSet::load(home.join("public"))?),
+            pending_joins: Mutex::new(DatabaseSet::load(home.join("pending"))?),
             last_read_ms: Mutex::new(HashMap::new()),
             next_round_at: Mutex::new(HashMap::new()),
             rounds_running: Mutex::new(HashSet::new()),
@@ -370,7 +385,12 @@ impl PublicDiscovery {
             wake: tokio::sync::Notify::new(),
             window_secs: window_secs.max(1),
             bootstrap,
-        }
+        })
+    }
+
+    /// The length of a window.
+    pub fn window(&self) -> Duration {
+        Duration::from_secs(self.window_secs)
     }
 
     /// True when public discovery is on for `db` on this node.
@@ -397,14 +417,27 @@ impl PublicDiscovery {
         self.pending_joins.lock().expect("pending joins").ids()
     }
 
-    /// Stores a pending join of `db` and asks for a round now.
+    /// Stores a pending join of `db` and asks for a round now. The waits between the
+    /// reads of the join start again from [`WAITING_JOIN_FIRST_RETRY`].
     pub fn add_pending_join(&self, db: Digest) -> std::io::Result<()> {
         self.pending_joins
             .lock()
             .expect("pending joins")
             .set(db, true)?;
+        self.waiting_join_reads
+            .lock()
+            .expect("waiting join reads")
+            .remove(&db);
         self.round_now(db);
         Ok(())
+    }
+
+    /// True when a join of `db` with the database id only waits.
+    pub fn is_pending_join(&self, db: &Digest) -> bool {
+        self.pending_joins
+            .lock()
+            .expect("pending joins")
+            .contains(db)
     }
 
     /// Ends the pending join of `db`, if there is one. Returns true when it ended.
@@ -463,23 +496,31 @@ impl PublicDiscovery {
         due && self.rounds_running.lock().expect("rounds").insert(db)
     }
 
-    /// Marks the round of `db` as ended. After a round that succeeded, the next one
-    /// comes in the next window, after a random delay of up to half a window; after
-    /// a failure, after a quarter of a window.
-    pub fn end_round(&self, db: Digest, succeeded: bool) {
+    /// Marks the round of `db` as ended. After a round that succeeded for
+    /// `round_window` (the window that it read and wrote), the next one comes in the
+    /// window after it, after a random delay of up to half a window: a round that
+    /// ended in a later window does not skip that window. After a failure (`None`),
+    /// the next round comes after a quarter of a window.
+    pub fn end_round(&self, db: Digest, round_window: Option<u64>) {
         let window = Duration::from_secs(self.window_secs);
-        let wait = if succeeded {
-            let into_window = Duration::from_millis(
-                unix_ms_now() % (self.window_secs.saturating_mul(1000)).max(1),
-            );
-            window.saturating_sub(into_window) + random_below(window / 2)
-        } else {
-            (window / 4).max(Duration::from_secs(1))
+        let wait = match round_window {
+            Some(round_window) => {
+                wait_until_window_after(round_window, self.window_secs, unix_ms_now())
+                    + random_below(window / 2)
+            }
+            None => (window / 4).max(Duration::from_secs(1)),
         };
         self.next_round_at
             .lock()
             .expect("next round")
             .insert(db, Instant::now() + wait);
+        self.rounds_running.lock().expect("rounds").remove(&db);
+    }
+
+    /// Marks the round of `db` as ended because the node went offline: it does not
+    /// count as a read, and the next round comes as soon as the node is online.
+    pub fn end_round_cut_by_offline(&self, db: Digest) {
+        self.next_round_at.lock().expect("next round").remove(&db);
         self.rounds_running.lock().expect("rounds").remove(&db);
     }
 
@@ -509,11 +550,20 @@ impl PublicDiscovery {
             .min(longest)
     }
 
-    /// Forgets the schedule of the databases that no longer need rounds.
+    /// Forgets the schedule, the time of the last read and the count of the reads of
+    /// a waiting join of the databases that no longer need rounds.
     pub fn keep_schedule_of(&self, needed: &[Digest]) {
         self.next_round_at
             .lock()
             .expect("next round")
+            .retain(|db, _| needed.contains(db));
+        self.last_read_ms
+            .lock()
+            .expect("last read")
+            .retain(|db, _| needed.contains(db));
+        self.waiting_join_reads
+            .lock()
+            .expect("waiting join reads")
             .retain(|db, _| needed.contains(db));
     }
 
@@ -534,9 +584,10 @@ impl PublicDiscovery {
         Ok(started)
     }
 
-    /// Stops the DHT client, if it runs: no database needs it now.
-    pub async fn stop_client(&self) {
-        self.client.lock().await.take();
+    /// Stops the DHT client, if it runs: no database needs it now, or the node is
+    /// offline. Returns true when a client ran.
+    pub async fn stop_client(&self) -> bool {
+        self.client.lock().await.take().is_some()
     }
 
     /// Reads the item of `db` in `window`.
@@ -623,6 +674,15 @@ pub fn window_secs_from_env_value(value: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT_WINDOW_SECS)
 }
 
+/// How long from `now_ms` until the start of the window after `round_window`; zero
+/// when that window started already.
+fn wait_until_window_after(round_window: u64, window_secs: u64, now_ms: u64) -> Duration {
+    let next_window_start_ms = round_window
+        .saturating_add(1)
+        .saturating_mul(window_secs.max(1).saturating_mul(1000));
+    Duration::from_millis(next_window_start_ms.saturating_sub(now_ms))
+}
+
 fn unix_ms_now() -> u64 {
     sameroot_core::now_ms()
 }
@@ -657,13 +717,119 @@ mod tests {
         }
     }
 
+    fn scratch_home(name: &str) -> PathBuf {
+        let home =
+            std::env::temp_dir().join(format!("sameroot-public-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
     #[test]
     fn a_waiting_join_reads_again_soon_then_less_often() {
-        let discovery = PublicDiscovery::load(&std::env::temp_dir(), DEFAULT_WINDOW_SECS, None);
+        let discovery =
+            PublicDiscovery::load(&scratch_home("waits"), DEFAULT_WINDOW_SECS, None).unwrap();
         let waits: Vec<u64> = (1..=6)
             .map(|reads| discovery.waiting_join_wait(reads).as_secs())
             .collect();
         assert_eq!(waits, vec![15, 30, 60, 120, 150, 150]);
+    }
+
+    #[test]
+    fn a_new_join_of_the_same_database_starts_its_waits_again() {
+        let home = scratch_home("rejoin");
+        let discovery = PublicDiscovery::load(&home, DEFAULT_WINDOW_SECS, None).unwrap();
+        let db = database(40);
+        discovery.add_pending_join(db).unwrap();
+        for _ in 0..4 {
+            assert!(discovery.start_round_if_due(db, Instant::now()));
+            discovery.end_waiting_join_round(db);
+            discovery.round_now(db);
+        }
+        assert_eq!(
+            discovery.waiting_join_reads.lock().unwrap().get(&db),
+            Some(&4)
+        );
+        assert!(discovery.end_pending_join(&db).unwrap());
+        assert!(!discovery.is_pending_join(&db));
+        discovery.add_pending_join(db).unwrap();
+        assert!(discovery.is_pending_join(&db));
+        assert_eq!(discovery.waiting_join_reads.lock().unwrap().get(&db), None);
+        assert!(discovery.start_round_if_due(db, Instant::now()));
+        discovery.end_waiting_join_round(db);
+        assert_eq!(
+            discovery.waiting_join_reads.lock().unwrap().get(&db),
+            Some(&1)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_round_cut_by_offline_does_not_count_and_comes_again_at_once() {
+        let home = scratch_home("offline-round");
+        let discovery = PublicDiscovery::load(&home, DEFAULT_WINDOW_SECS, None).unwrap();
+        let db = database(41);
+        assert!(discovery.start_round_if_due(db, Instant::now()));
+        assert!(!discovery.start_round_if_due(db, Instant::now()));
+        discovery.end_round_cut_by_offline(db);
+        assert_eq!(discovery.waiting_join_reads.lock().unwrap().get(&db), None);
+        assert!(discovery.start_round_if_due(db, Instant::now()));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_schedule_forgets_every_trace_of_a_database_that_needs_no_rounds() {
+        let home = scratch_home("prune");
+        let discovery = PublicDiscovery::load(&home, DEFAULT_WINDOW_SECS, None).unwrap();
+        let (kept, dropped) = (database(42), database(43));
+        for db in [kept, dropped] {
+            assert!(discovery.start_round_if_due(db, Instant::now()));
+            discovery.note_read(db, 1);
+            discovery.end_waiting_join_round(db);
+        }
+        discovery.keep_schedule_of(&[kept]);
+        assert!(discovery.last_read_ms(&kept).is_some());
+        assert!(discovery.last_read_ms(&dropped).is_none());
+        assert!(
+            discovery
+                .waiting_join_reads
+                .lock()
+                .unwrap()
+                .contains_key(&kept)
+        );
+        assert!(
+            !discovery
+                .waiting_join_reads
+                .lock()
+                .unwrap()
+                .contains_key(&dropped)
+        );
+        assert!(
+            !discovery
+                .next_round_at
+                .lock()
+                .unwrap()
+                .contains_key(&dropped)
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_next_round_comes_in_the_window_after_the_one_that_the_round_wrote() {
+        let window_ms = DEFAULT_WINDOW_SECS * 1000;
+        assert_eq!(
+            wait_until_window_after(5, DEFAULT_WINDOW_SECS, 5 * window_ms),
+            Duration::from_millis(window_ms)
+        );
+        assert_eq!(
+            wait_until_window_after(5, DEFAULT_WINDOW_SECS, 6 * window_ms - 1),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            wait_until_window_after(5, DEFAULT_WINDOW_SECS, 6 * window_ms + 30_000),
+            Duration::ZERO,
+            "a round that ended in the next window does not skip it"
+        );
     }
 
     #[test]
@@ -843,14 +1009,40 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("public");
         let _ = std::fs::remove_file(&path);
-        let mut set = DatabaseSet::load(path.clone());
+        let mut set = DatabaseSet::load(path.clone()).unwrap();
         assert!(set.set(database(1), true).unwrap());
         assert!(!set.set(database(1), true).unwrap());
         assert!(set.set(database(2), true).unwrap());
         assert!(set.set(database(2), false).unwrap());
-        let reloaded = DatabaseSet::load(path);
+        let reloaded = DatabaseSet::load(path).unwrap();
         assert_eq!(reloaded.ids(), vec![database(1)]);
         assert!(reloaded.contains(&database(1)) && !reloaded.contains(&database(2)));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_set_as_it_was_and_a_retry_saves() {
+        let dir = scratch_home("failed-save");
+        let missing_dir = dir.join("missing");
+        let mut set = DatabaseSet::load(missing_dir.join("public")).unwrap();
+        assert!(set.set(database(1), true).is_err());
+        assert!(!set.contains(&database(1)));
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        assert!(set.set(database(1), true).unwrap(), "a retry saves");
+        assert_eq!(
+            DatabaseSet::load(missing_dir.join("public")).unwrap().ids(),
+            vec![database(1)]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_set_file_that_cannot_be_read_is_an_error_not_an_empty_set() {
+        let dir = scratch_home("unreadable");
+        assert!(DatabaseSet::load(dir.clone()).is_err());
+        assert!(PublicDiscovery::load(&dir.join("no-such-home"), 600, None).is_ok());
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        assert!(PublicDiscovery::load(&dir, 600, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -875,7 +1067,7 @@ mod tests {
         .unwrap();
         let home = std::env::temp_dir().join(format!("sameroot-dht-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let discovery = PublicDiscovery::load(&home, 600, Some(testnet.bootstrap.clone()));
+        let discovery = PublicDiscovery::load(&home, 600, Some(testnet.bootstrap.clone())).unwrap();
         let (db, other_db) = (database(10), database(11));
         let window = discovery.current_window();
         assert!(discovery.read(&db, window).await.unwrap().item.is_none());

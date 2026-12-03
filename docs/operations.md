@@ -164,9 +164,10 @@ A node learns its first peer from the invite that it joined with. After that, no
 sync a database tell each other the other holders, and each node keeps them in the file
 `known` of its home (design 0005 §5). Thus nodes that joined through one node also sync
 with each other, and they continue when that node is offline. A node dials known peers
-while a database has fewer than 8 sessions. A known peer whose dial fails waits 5
-minutes before the next dial, then 10, and so on up to 1 hour, so that the other known
-peers get their turn. A dial that succeeds ends the wait.
+while a database has fewer than 8 sessions. A known peer whose dial fails for a
+database waits 5 minutes before the next dial for that database, then 10, and so on up
+to 1 hour, so that the other known peers get their turn. The wait applies only to that
+database. A dial that succeeds ends the wait.
 
 ```bash
 sameroot status        # a line "known: invite 1, exchange 2 · public discovery off"
@@ -206,11 +207,18 @@ first half of the window:
 
 1. It reads the items of the database for this window and for the window before.
 2. It adds each holder that an item names to its known peers as `public`, and it dials
-   the holder with the blind opening.
+   the holder with the blind opening. An item never replaces a known contact. It can
+   only add a relay or addresses to a contact with the endpoint id only. A holder from
+   an item that gives no session within 3 windows (30 minutes) leaves the known peers.
 3. When the item of this window does not name the node, the node writes a new item.
    The new item names the node with its relay and at most 4 direct addresses. It also
    keeps the holders that the old item named, and it adds the peers of this node that
-   announce the database too.
+   announce the database too. After the write, the node reads the item once more. When
+   the write of another node replaced it, the node merges the two items and writes
+   again.
+
+The next round comes in the window after the window of the last round, also when that
+round ended late.
 
 A node with the database id only joins through the holders that announce it:
 
@@ -219,11 +227,19 @@ sameroot join 'sameroot:join?v=1&db=<id>'
 ```
 
 The node keeps a pending join in the file `pending` of its home. It reads the DHT for
-the database at once and then one time in each window, and it dials each holder that it
-finds with the blind opening. The first session brings the genesis. A pending join only
-reads: it writes nothing. `sameroot status` shows a `joining` line with the time of the
-last read. After the join, public discovery stays off for the database until you turn
-it on.
+the database at once. When it finds no holder, it reads again after 15 s, and each
+further wait is twice as long, up to a quarter of a window (150 s). It dials each holder
+that it finds with the blind opening. A holder whose dial fails waits 15 s, then twice
+as long after each further failure. The first session brings the genesis. A session
+that does not bring the genesis within 30 s ends. A pending join only reads: it writes
+nothing. `sameroot status` shows a `joining` line with the time of the last read. After
+the join, public discovery stays off for the database until you turn it on.
+
+To stop a join that waits, for example after a wrong id:
+
+```bash
+sameroot join --cancel <id>      # the database id, or its start
+```
 
 What is announced, and to whom:
 - The DHT sees the IP address of a node that reads or writes, and the key of the item.
@@ -236,8 +252,9 @@ What is announced, and to whom:
   no discovery in that window: nodes that know each other continue to sync.
 
 The node starts its DHT client only while a database has public discovery on or a
-join waits. It never reads or writes the DHT while `sameroot offline on` is on. A setting
-takes effect in `hello` for new sessions only.
+join waits. `sameroot offline on` stops the DHT client, and the node never reads or
+writes the DHT while it is offline. `sameroot discover public off` stops the next write
+of an item at once. The setting takes effect in `hello` for new sessions only.
 
 The client starts from the entry points of the crate `mainline`:
 `router.bittorrent.com`, `dht.transmissionbt.com`, `dht.libtorrent.org` and
@@ -249,7 +266,8 @@ while relays are on.
 ### Working offline
 
 `sameroot offline on` closes every peer connection of a running node (the ledger and the
-values), refuses new ones and stops dialling. The node keeps working: local writes and
+values), refuses new ones and stops dialling. It also stops the downloads of values and
+the DHT client of public discovery. The node keeps working: local writes and
 reads go on, and agents keep their memory. `sameroot offline off` reconnects; the node
 and its peers compare trees and converge to one state, with each write that either side
 made meanwhile.

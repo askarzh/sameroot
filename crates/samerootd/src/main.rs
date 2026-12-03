@@ -30,7 +30,8 @@ mod discovery;
 mod public;
 
 use discovery::{
-    DialBackoff, DiscoverySettings, KnownPeer, KnownPeers, LocalRefusals, Source, blind_opening,
+    DialBackoff, DiscoverySettings, FIRST_DIAL_BACKOFF, KnownPeer, KnownPeers, LocalRefusals,
+    Source, UNVERIFIED_PUBLIC_PEER_WINDOWS, WAITING_JOIN_FIRST_DIAL_BACKOFF, blind_opening,
     blind_reply, contact_of, invite_from_address, invite_from_offer, offer_in_normal_form,
 };
 use iroh::address_lookup::AddrFilter;
@@ -389,6 +390,8 @@ struct Node {
     events: mpsc::UnboundedSender<Event>,
     /// Value hashes being fetched now.
     fetching: Mutex<HashSet<Digest>>,
+    /// The tasks of the value fetches that run now, so that `offline` can abort them.
+    running_fetches: Mutex<HashMap<Digest, tokio::task::AbortHandle>>,
     /// Value hashes known to be held, so the sweep doesn't ask the blob store again.
     held: Arc<Mutex<HashSet<Digest>>>,
     /// Values written now, between the blob store and the ledger: kept from the
@@ -440,9 +443,10 @@ impl Node {
         true
     }
 
-    /// Goes offline (closes every peer connection, of the ledger and of values; no
-    /// dials and no accepts until it goes online again) or online. Writes stay local
-    /// while offline and reach the peers after it.
+    /// Goes offline (closes every peer connection, of the ledger and of values, and
+    /// aborts the value fetches that run; no dials, no accepts, no new fetches and no
+    /// reads or writes of the DHT until it goes online again) or online. Writes stay
+    /// local while offline and reach the peers after it.
     fn set_offline(&self, offline: bool) {
         self.offline
             .store(offline, std::sync::atomic::Ordering::SeqCst);
@@ -456,10 +460,35 @@ impl Node {
             for conn in connections {
                 conn.close(0u32.into(), b"offline");
             }
-            log("offline: connections closed, no dials");
+            let fetches: Vec<tokio::task::AbortHandle> = self
+                .running_fetches
+                .lock()
+                .expect("running fetches")
+                .drain()
+                .map(|(_, fetch)| fetch)
+                .collect();
+            for fetch in &fetches {
+                fetch.abort();
+            }
+            log(format!(
+                "offline: connections closed, {} value fetch(es) stopped, no dials",
+                fetches.len()
+            ));
         } else {
             log("online again");
         }
+    }
+
+    /// Stops the DHT client while the node is offline, and says so in the log.
+    async fn stop_dht_client_while_offline(&self) {
+        if self.public.stop_client().await {
+            log("public discovery: the DHT client stopped, the node is offline");
+        }
+    }
+
+    /// How long a known peer from a public item may stay without a session.
+    fn unverified_public_peer_lifetime(&self) -> Duration {
+        self.public.window() * UNVERIFIED_PUBLIC_PEER_WINDOWS
     }
 
     fn is_retired(&self, db: &Digest) -> bool {
@@ -522,19 +551,26 @@ impl Node {
     /// One round of public discovery for `db` (design 0005 §7.2): reads the items of
     /// this window and of the one before, keeps the holders that they name and dials
     /// them with the blind opening, and, when `announce`, writes an item that names
-    /// this node if the item of this window does not.
+    /// this node if the item of this window does not. Each read and write checks
+    /// first that the node is online. A round without `announce` serves a waiting
+    /// join: a holder whose dial fails waits [`WAITING_JOIN_FIRST_DIAL_BACKOFF`] at
+    /// first. Returns the window that the round read and wrote.
     async fn public_discovery_round(
         self: &Arc<Self>,
         db: Digest,
         announce: bool,
-    ) -> Result<(), String> {
-        if self.is_offline() {
-            return Err(OFFLINE.into());
-        }
+    ) -> Result<u64, String> {
         let window = self.public.current_window();
-        let current = self.public.read(&db, window).await?;
-        let previous = self.public.read(&db, window.saturating_sub(1)).await?;
+        let current = self.read_public_window(&db, window).await?;
+        let previous = self
+            .read_public_window(&db, window.saturating_sub(1))
+            .await?;
         self.public.note_read(db, now_ms());
+        let first_backoff = if announce {
+            FIRST_DIAL_BACKOFF
+        } else {
+            WAITING_JOIN_FIRST_DIAL_BACKOFF
+        };
         let holders: Vec<Invite> = [current.item.as_ref(), previous.item.as_ref()]
             .into_iter()
             .flatten()
@@ -544,7 +580,7 @@ impl Node {
         for peer in self.learn_public_holders(&db, holders) {
             let node = self.clone();
             holder_dials.spawn(async move {
-                let result = node.dial_known_peer(db, &peer).await;
+                let result = node.dial_known_peer(db, &peer, first_backoff).await;
                 (peer.invite.endpoint, result)
             });
         }
@@ -563,18 +599,29 @@ impl Node {
                 _ => {}
             }
         }
-        announced
+        announced.map(|()| window)
     }
 
-    /// Keeps the holders of `db` that a public item named, as `public` when the table
-    /// does not know them, and returns the ones to dial now: no session yet, not
-    /// waiting after a failed dial, as many as the database has room for.
+    /// Reads the item of `db` in `window`, unless the node is offline.
+    async fn read_public_window(&self, db: &Digest, window: u64) -> Result<WindowRead, String> {
+        if self.is_offline() {
+            return Err(OFFLINE.into());
+        }
+        self.public.read(db, window).await
+    }
+
+    /// Keeps the holders of `db` that a public item named, as `public` (see
+    /// [`KnownPeers::add_from_public_item`]), and returns the ones to dial now: no
+    /// session yet, not waiting after a failed dial, as many as the database has room
+    /// for. Before that, it removes the peers from public items that had no session
+    /// for [`UNVERIFIED_PUBLIC_PEER_WINDOWS`] windows.
     fn learn_public_holders(&self, db: &Digest, holders: Vec<Invite>) -> Vec<KnownPeer> {
         let own_endpoint = self.endpoint.id().to_string();
         let table = {
             let mut known = self.known.lock().expect("known");
+            known.forget_unverified_public(now_ms(), self.unverified_public_peer_lifetime());
             for invite in &holders {
-                known.add_if_unknown(db, invite.clone(), Source::Public, &own_endpoint);
+                known.add_from_public_item(db, invite.clone(), &own_endpoint);
             }
             if let Err(e) = known.save_if_due(now_ms()) {
                 log(format!("known peers: {e}"));
@@ -597,7 +644,7 @@ impl Node {
                 && !connected
                     .iter()
                     .any(|c| c.to_string() == peer.invite.endpoint)
-                && !backoff.is_waiting(&peer.invite.endpoint, now)
+                && !backoff.is_waiting(db, &peer.invite.endpoint, now)
             {
                 chosen.push(peer.clone());
             }
@@ -608,7 +655,11 @@ impl Node {
     /// Writes an item for `db` in `window` that names this node, unless the item of
     /// the window names it already. The new item keeps the writer and the peers of the
     /// item that it replaces, with the peers of this node that said `pub`. A write
-    /// that another write came before is tried once more, after a new read.
+    /// that another write came before is tried once more, after a new read. Right
+    /// before each write, it checks that the node is online and that public discovery
+    /// is still on for `db`. After a write, it reads the window once more: when a
+    /// write of another node replaced the item and this node is not in it, it merges
+    /// and writes once more.
     async fn announce_publicly(
         &self,
         db: Digest,
@@ -616,7 +667,8 @@ impl Node {
         mut current: WindowRead,
     ) -> Result<(), String> {
         let own = *self.endpoint.id().as_bytes();
-        let mut tries_left = 2;
+        let mut conflict_retries_left = 1;
+        let mut readbacks_left = 1;
         loop {
             if current.item.as_ref().is_some_and(|item| item.names(&own)) {
                 return Ok(());
@@ -630,9 +682,11 @@ impl Node {
                 peers: merged_peers(current.item.as_ref(), &self.public_peers_of(&db), &own),
             };
             let seq = (now_ms() as i64).max(current.seq.map_or(0, |s| s.saturating_add(1)));
-            tries_left -= 1;
             if self.is_offline() {
                 return Err(OFFLINE.into());
+            }
+            if !self.public.is_announced(&db) {
+                return Ok(());
             }
             match self
                 .public
@@ -644,10 +698,15 @@ impl Node {
                         "announced {} in the public DHT",
                         &db.to_hex()[..12]
                     ));
-                    return Ok(());
+                    if readbacks_left == 0 {
+                        return Ok(());
+                    }
+                    readbacks_left -= 1;
+                    current = self.read_public_window(&db, window).await?;
                 }
-                Err(WriteFailure::Conflict) if tries_left > 0 => {
-                    current = self.public.read(&db, window).await?;
+                Err(WriteFailure::Conflict) if conflict_retries_left > 0 => {
+                    conflict_retries_left -= 1;
+                    current = self.read_public_window(&db, window).await?;
                 }
                 Err(e) => return Err(format!("write: {e}")),
             }
@@ -751,9 +810,15 @@ impl Node {
     /// Known peers to dial: for each database with fewer than [`TARGET_SESSIONS`]
     /// sessions, those without a session and not waiting after a failed dial, the
     /// most recent session first. Peers from the exchange or the local network count
-    /// only while that kind of discovery runs; a peer from a public item counts
-    /// always, as each dial to it is blind.
+    /// only while that kind of discovery runs; a peer from a public item counts while
+    /// it is in the table, as each dial to it is blind. Before that, it removes the
+    /// peers from public items that had no session for
+    /// [`UNVERIFIED_PUBLIC_PEER_WINDOWS`] windows.
     fn known_peers_to_dial(&self) -> Vec<(Digest, KnownPeer)> {
+        self.known
+            .lock()
+            .expect("known")
+            .forget_unverified_public(now_ms(), self.unverified_public_peer_lifetime());
         let databases = self.store().databases().unwrap_or_default();
         let mut to_dial = Vec::new();
         for db in databases {
@@ -773,7 +838,7 @@ impl Node {
                     Source::Public => true,
                 })
                 .filter(|p| !connected.iter().any(|c| c.to_string() == p.invite.endpoint))
-                .filter(|p| !backoff.is_waiting(&p.invite.endpoint, now))
+                .filter(|p| !backoff.is_waiting(&db, &p.invite.endpoint, now))
                 .collect();
             candidates.sort_by_key(|p| std::cmp::Reverse(p.last_session_ms));
             to_dial.extend(candidates.into_iter().take(room).map(|p| (db, p)));
@@ -783,9 +848,14 @@ impl Node {
 
     /// Dials a known peer of `db` within its time limit: with the blind opening when
     /// the local network or a public item found it (design 0005 §4), else with the
-    /// plain one. A failed
-    /// dial makes the peer wait (see [`DialBackoff`]); a dial while offline does not.
-    async fn dial_known_peer(self: &Arc<Self>, db: Digest, peer: &KnownPeer) -> Result<(), String> {
+    /// plain one. A failed dial makes the peer wait for `db`, at first for
+    /// `first_backoff` (see [`DialBackoff`]); a dial while offline does not.
+    async fn dial_known_peer(
+        self: &Arc<Self>,
+        db: Digest,
+        peer: &KnownPeer,
+        first_backoff: Duration,
+    ) -> Result<(), String> {
         let result = match peer.source {
             Source::Local | Source::Public => match endpoint_addr_of(&peer.invite) {
                 Ok(addr) => tokio::time::timeout(BLIND_DIAL_TIMEOUT, self.dial_blind(db, addr))
@@ -801,9 +871,11 @@ impl Node {
         };
         let mut backoff = self.known_peer_backoff.lock().expect("known peer backoff");
         match &result {
-            Ok(()) => backoff.record_success(&peer.invite.endpoint),
+            Ok(()) => backoff.record_success(&db, &peer.invite.endpoint),
             Err(e) if e == OFFLINE => {}
-            Err(_) => backoff.record_failure(&peer.invite.endpoint, Instant::now()),
+            Err(_) => {
+                backoff.record_failure(&db, &peer.invite.endpoint, Instant::now(), first_backoff)
+            }
         }
         result
     }
@@ -821,15 +893,17 @@ impl Node {
     }
 
     /// Fetches a value of `db` by hash from the database's peers, unless it is
-    /// already held, on its way, or known to be of the wrong size. Failures stay
-    /// quiet: the sweep tries again, and iroh-blobs resumes a partial value instead
-    /// of starting over.
+    /// already held, on its way, or known to be of the wrong size, or the node is
+    /// offline. Failures stay quiet: the sweep tries again, and iroh-blobs resumes a
+    /// partial value instead of starting over. A fetch checks again that the node is
+    /// online before its probe and before its download, and `offline` aborts it.
     ///
     /// `size` is what the signed record states. The blob's real size is learned
     /// first, verified, from its last chunk; a blob of any other size is never
     /// downloaded, so a record can't make every node fetch more than `maxValue`.
     fn fetch(self: &Arc<Self>, db: Digest, h: Digest, size: u64) {
-        if self.held.lock().expect("held").contains(&h)
+        if self.is_offline()
+            || self.held.lock().expect("held").contains(&h)
             || self
                 .wrong_size
                 .lock()
@@ -846,9 +920,16 @@ impl Node {
             return;
         }
         let node = self.clone();
-        tokio::spawn(async move {
-            // A bounded number at once; the rest wait their turn.
+        let mut running_fetches = self.running_fetches.lock().expect("running fetches");
+        let fetch_task = tokio::spawn(async move {
+            let _in_progress = FetchInProgress {
+                node: node.clone(),
+                hash: h,
+            };
             let _permit = node.fetch_slots.acquire().await;
+            if node.is_offline() {
+                return;
+            }
             let peers = node.peers(&db);
             if !peers.is_empty() && !node.values.has(h).await.unwrap_or(false) {
                 let t = Instant::now();
@@ -863,7 +944,9 @@ impl Node {
                         .lock()
                         .expect("wrong size")
                         .insert((h, size));
-                    node.fetching.lock().expect("fetching").remove(&h);
+                    return;
+                }
+                if node.is_offline() {
                     return;
                 }
                 let download = node.downloader.download(hash(&h), peers);
@@ -891,8 +974,8 @@ impl Node {
                 let wait = (VALUE_SWEEP * 2u32.saturating_pow(tries.min(16))).min(MAX_BACKOFF);
                 b.insert(h, (tries, Instant::now() + wait));
             }
-            node.fetching.lock().expect("fetching").remove(&h);
         });
+        running_fetches.insert(h, fetch_task.abort_handle());
     }
 
     /// The verified size of a blob, learned by fetching only its last chunk: in
@@ -1799,13 +1882,15 @@ impl Node {
                 let backoff = self.known_peer_backoff.lock().expect("known peer backoff");
                 known_of_child
                     .into_iter()
-                    .filter(|p| !backoff.is_waiting(&p.invite.endpoint, now))
+                    .filter(|p| !backoff.is_waiting(&child, &p.invite.endpoint, now))
                     .collect()
             };
             let mut known_dials = tokio::task::JoinSet::new();
             for peer in ready_to_dial {
                 let node = self.clone();
-                known_dials.spawn(async move { node.dial_known_peer(child, &peer).await });
+                known_dials.spawn(async move {
+                    node.dial_known_peer(child, &peer, FIRST_DIAL_BACKOFF).await
+                });
             }
             while known_dials.join_next().await.is_some() {}
             return Ok(());
@@ -2297,13 +2382,7 @@ impl Node {
                         .insert("peers", Value::Array(peers))
                         .insert("known", known_by_source)
                         .insert("public", Value::Bool(self.public.is_announced(&db)))
-                        .insert(
-                            "writesAs",
-                            Value::Text(match subspace {
-                                Subspace::Owner(k) => k.to_hex(),
-                                Subspace::Shared => "shared".into(),
-                            }),
-                        )
+                        .insert("writesAs", Value::Text(writes_as_text(&subspace)))
                         .insert("delegated", Value::Bool(cert.is_some()))
                         .insert_opt("writeError", write_error.map(Value::Text))
                         .insert_opt("successor", successor.map(|s| Value::Text(s.to_hex())))
@@ -2378,8 +2457,18 @@ impl Node {
             "offline" => {
                 if let Some(on) = req.flag("on") {
                     self.set_offline(on);
+                    if on {
+                        self.stop_dht_client_while_offline().await;
+                    }
                 }
                 out.insert("offline", Value::Bool(self.is_offline()));
+            }
+            "write.subspace" => {
+                let db = self.resolve_db(&req)?;
+                let (subspace, cert) = self.write_identity(&db)?;
+                out.insert("db", Value::Text(db.to_hex()))
+                    .insert("writesAs", Value::Text(writes_as_text(&subspace)))
+                    .insert("delegated", Value::Bool(cert.is_some()));
             }
             "peers" => {
                 let db = self.resolve_db(&req)?;
@@ -2449,6 +2538,40 @@ impl Node {
                 .map_err(|e| e.to_string())?;
                 self.dial(db, &invite).await?;
                 out.insert("db", Value::Text(invite.db.clone()));
+            }
+            "join.cancel" => {
+                let wanted = req
+                    .text("db")
+                    .map(str::to_ascii_lowercase)
+                    .filter(|id| !id.is_empty())
+                    .ok_or("db missing: the id of the pending join, or its start")?;
+                let matching: Vec<Digest> = self
+                    .public
+                    .pending_joins()
+                    .into_iter()
+                    .filter(|db| db.to_hex().starts_with(&wanted))
+                    .collect();
+                let db = match matching.as_slice() {
+                    [db] => *db,
+                    [] => return Err(format!("no pending join of {wanted}")),
+                    _ => {
+                        return Err(format!(
+                            "several pending joins start with {wanted}: give more of the id"
+                        ));
+                    }
+                };
+                if !self
+                    .public
+                    .end_pending_join(&db)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err(format!("no pending join of {wanted}"));
+                }
+                log(format!(
+                    "the join of {} with its id only is cancelled",
+                    &db.to_hex()[..12]
+                ));
+                out.insert("db", Value::Text(db.to_hex()));
             }
             "negate" => {
                 let db = self.resolve_db(&req)?;
@@ -2946,6 +3069,37 @@ impl Node {
     }
 }
 
+/// The subspace that a node writes in, as `status` and `write.subspace` say it: the
+/// owner key in hex, or `shared`.
+fn writes_as_text(subspace: &Subspace) -> String {
+    match subspace {
+        Subspace::Owner(k) => k.to_hex(),
+        Subspace::Shared => "shared".into(),
+    }
+}
+
+/// Marks a value hash as being fetched until it is dropped: at the end of its fetch,
+/// also when `offline` aborts the fetch.
+struct FetchInProgress {
+    node: Arc<Node>,
+    hash: Digest,
+}
+
+impl Drop for FetchInProgress {
+    fn drop(&mut self) {
+        self.node
+            .fetching
+            .lock()
+            .expect("fetching")
+            .remove(&self.hash);
+        self.node
+            .running_fetches
+            .lock()
+            .expect("running fetches")
+            .remove(&self.hash);
+    }
+}
+
 /// The address of the endpoint that an invite names: its id, its relay and its
 /// direct addresses (those that do not parse are left out).
 fn endpoint_addr_of(invite: &Invite) -> Result<EndpointAddr, String> {
@@ -3157,7 +3311,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::var("SAMEROOT_DHT_WINDOW_SECS").ok().as_deref(),
         ),
         public::bootstrap_from_env_value(std::env::var("SAMEROOT_DHT_BOOTSTRAP").ok().as_deref()),
-    );
+    )?;
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let node = Arc::new(Node {
         home: home.clone(),
@@ -3177,6 +3331,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public,
         events: events_tx,
         fetching: Mutex::new(HashSet::new()),
+        running_fetches: Mutex::new(HashMap::new()),
         held,
         writing,
         pinned: Mutex::new(
@@ -3318,6 +3473,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ = n.public.wake.notified() => {}
             }
             if n.is_offline() {
+                n.stop_dht_client_while_offline().await;
                 continue;
             }
             let work = n.public_discovery_work();
@@ -3336,18 +3492,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::spawn(async move {
                     let result = node.public_discovery_round(db, announce).await;
                     match &result {
-                        Err(e) if e != OFFLINE => {
-                            log(format!("public discovery of {}: {e}", &db.to_hex()[..12]))
+                        Err(e) if e == OFFLINE => {
+                            node.public.end_round_cut_by_offline(db);
+                            return;
                         }
-                        _ => {}
+                        Err(e) => log(format!("public discovery of {}: {e}", &db.to_hex()[..12])),
+                        Ok(_) => {}
                     }
-                    let still_waiting = !announce
-                        && node.public.pending_joins().contains(&db)
-                        && !node.holds_genesis(&db);
+                    let still_waiting =
+                        !announce && node.public.is_pending_join(&db) && !node.holds_genesis(&db);
                     if still_waiting {
                         node.public.end_waiting_join_round(db);
                     } else {
-                        node.public.end_round(db, result.is_ok());
+                        node.public.end_round(db, result.ok());
                     }
                 });
             }
@@ -3379,7 +3536,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for (db, peer) in n.known_peers_to_dial() {
                 let n = n.clone();
                 known_dials.spawn(async move {
-                    let result = n.dial_known_peer(db, &peer).await;
+                    let result = n.dial_known_peer(db, &peer, FIRST_DIAL_BACKOFF).await;
                     (db, peer.invite, result)
                 });
             }
