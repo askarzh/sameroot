@@ -287,8 +287,9 @@ until sameroot status | grep -q '^database '; do sleep 5; done
 ```
 
 While it waits, `sameroot status` on the new machine shows a `joining` line. The DHT
-is public and slow, so this can take from seconds to some minutes. Turn it off again
-with `sameroot discover public off` on the holder. See
+is public and slow, so this can take from seconds to some minutes. To stop waiting,
+run `sameroot join --cancel <id>` on the new machine (v0.2.2 or later). Turn public
+discovery off again with `sameroot discover public off` on the holder. See
 [operations](docs/operations.md#public-discovery) for what the DHT sees.
 
 **Clean up.** On each machine, stop the node (`pkill -x samerootd`), remove the
