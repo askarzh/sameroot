@@ -474,7 +474,7 @@ fn tools() -> Json {
     let writer = json!({ "type": "string", "description": "In the shared subspace (SAMEROOT_SUBSPACE=shared): the key, in hex, of the agent whose keys to read; default: this agent" });
     json!([
         { "name": "memory_status",
-          "description": "The node and database behind this memory: device, database, record count, root, connected peers, encryption.",
+          "description": "The node and database behind this memory: device, whether the node is offline, database, record count, root, connected peers, values still missing, a write error, encryption.",
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "memory_set",
           "description": "Store a JSON value under a key (encrypted, name hidden; replaces the current value; history is kept in the ledger).",
@@ -554,14 +554,21 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                 .unwrap_or(&[])
                 .iter()
                 .filter_map(|d| match d {
-                    Value::Map(m) => Some(json!({
-                        "id": m.text("id").unwrap_or(""),
-                        "name": m.text("name").unwrap_or(""),
-                        "records": m.uint("records").unwrap_or(0),
-                        "root": m.text("state").unwrap_or(""),
-                        "peers": m.list("peers").map_or(0, <[Value]>::len),
-                        "writesAs": m.text("writesAs").unwrap_or(""),
-                    })),
+                    Value::Map(m) => {
+                        let mut database = json!({
+                            "id": m.text("id").unwrap_or(""),
+                            "name": m.text("name").unwrap_or(""),
+                            "records": m.uint("records").unwrap_or(0),
+                            "root": m.text("state").unwrap_or(""),
+                            "peers": m.list("peers").map_or(0, <[Value]>::len),
+                            "writesAs": m.text("writesAs").unwrap_or(""),
+                            "valuesMissing": m.uint("valuesMissing").unwrap_or(0),
+                        });
+                        if let Some(write_error) = m.text("writeError") {
+                            database["writeError"] = json!(write_error);
+                        }
+                        Some(database)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -570,8 +577,8 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
             } else {
                 json!({ "subspace": "owner" })
             };
-            Ok(
-                json!({ "device": r.text("device").unwrap_or(""), "databases": dbs,
+            Ok(json!({ "device": r.text("device").unwrap_or(""),
+                       "offline": r.flag("offline") == Some(true), "databases": dbs,
                        "selected": ctx.db_prefix, "writes": subspace,
                        "encryption": match &ctx.key {
                            Some(k) => json!({ "values": "sealed (XChaCha20-Poly1305)",
@@ -579,8 +586,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                                               "keyId": k.id_hex() }),
                            None => json!({ "values": if ctx.allow_plaintext { "plaintext (allowed)" } else { "no key: writes refused" },
                                            "names": "public" }),
-                       } }),
-            )
+                       } }))
         }
         "memory_set" => {
             let key = arg(args, "key")?;
@@ -752,7 +758,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("sameroot-mcp {}", env!("CARGO_PKG_VERSION"));
+            println!("sameroot-mcp {}", sameroot_rpc::build_version());
             return;
         }
         Some("keygen") => {
@@ -1525,6 +1531,43 @@ mod tests {
             json!({ "key": "secret-name" }),
         );
         assert_eq!(*f.deleted_paths.borrow(), vec!["secret-name".to_owned()]);
+    }
+
+    #[test]
+    fn status_shows_offline_missing_values_and_a_write_error() {
+        let c = ctx(Some(MemoryKey::generate()), true, false);
+        let status_of_node = |offline: bool, write_error: Option<&'static str>| {
+            move |_: Map| -> Result<Map, String> {
+                let mut database = Map::new();
+                database
+                    .insert("id", Value::Text(DB_HEX.into()))
+                    .insert("valuesMissing", Value::Uint(3));
+                if let Some(write_error) = write_error {
+                    database.insert("writeError", Value::Text(write_error.into()));
+                }
+                let mut out = Map::new();
+                out.insert("ok", Value::Bool(true))
+                    .insert("offline", Value::Bool(offline))
+                    .insert("databases", Value::Array(vec![Value::Map(database)]));
+                Ok(out)
+            }
+        };
+        let broken = call(
+            &c,
+            &status_of_node(true, Some("no certificate")),
+            "memory_status",
+            json!({}),
+        );
+        assert_eq!(broken["offline"], json!(true));
+        assert_eq!(broken["databases"][0]["valuesMissing"], json!(3));
+        assert_eq!(
+            broken["databases"][0]["writeError"],
+            json!("no certificate")
+        );
+
+        let healthy = call(&c, &status_of_node(false, None), "memory_status", json!({}));
+        assert_eq!(healthy["offline"], json!(false));
+        assert!(healthy["databases"][0].get("writeError").is_none());
     }
 
     #[test]

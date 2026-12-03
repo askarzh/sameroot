@@ -2184,6 +2184,7 @@ impl Node {
             "status" => {
                 let addr = self.endpoint.addr();
                 out.insert("offline", Value::Bool(self.is_offline()));
+                out.insert("version", Value::Text(sameroot_rpc::build_version()));
                 out.insert("device", Value::Text(self.device.public().to_hex()))
                     .insert("endpoint", Value::Text(self.endpoint.id().to_string()))
                     .insert(
@@ -3081,6 +3082,10 @@ async fn serve_rpc(node: Arc<Node>, socket: PathBuf) -> std::io::Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("samerootd {}", sameroot_rpc::build_version());
+        return Ok(());
+    }
     let home = home();
     std::fs::create_dir_all(&home)?;
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;

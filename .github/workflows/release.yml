@@ -35,6 +35,8 @@ jobs:
                   key: ${{ matrix.target }}
 
             - name: Build
+              env:
+                  SAMEROOT_BUILD_COMMIT: ${{ github.sha }}
               run: cargo build --release --locked -p samerootd -p sameroot -p sameroot-mcp
 
             - name: Package
@@ -60,11 +62,16 @@ jobs:
               with:
                   merge-multiple: true
 
-            - name: Draft release
+            - name: Draft release, or replace the archives of the existing release
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  gh release create "$GITHUB_REF_NAME" sameroot-*.tar.gz* \
-                      --repo "$GITHUB_REPOSITORY" --draft --prerelease \
-                      --title "Sameroot $GITHUB_REF_NAME (experimental)" \
-                      --notes "Experimental prototype: the format may still break. See README and docs/threat-model.md."
+                  if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+                      gh release upload "$GITHUB_REF_NAME" sameroot-*.tar.gz* \
+                          --repo "$GITHUB_REPOSITORY" --clobber
+                  else
+                      gh release create "$GITHUB_REF_NAME" sameroot-*.tar.gz* \
+                          --repo "$GITHUB_REPOSITORY" --draft --prerelease \
+                          --title "Sameroot $GITHUB_REF_NAME (experimental)" \
+                          --notes "Experimental prototype: the format may still break. See README and docs/threat-model.md."
+                  fi

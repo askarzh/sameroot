@@ -91,6 +91,39 @@ pub enum SealError {
     /// Reading or writing the key file failed.
     #[error("key file: {0}")]
     Io(#[from] std::io::Error),
+    /// The key file can be read or written by the group or by others.
+    #[error(
+        "{} can be read or written by other users (mode {:03o}): run `chmod 600 {}`",
+        .path.display(),
+        .mode,
+        .path.display()
+    )]
+    OpenToOthers {
+        /// The key file.
+        path: std::path::PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
+}
+
+/// The permission bits of the group and of others.
+const GROUP_AND_OTHERS_PERMISSIONS: u32 = 0o077;
+
+/// Refuses a key file that the group or others can read or write, as `ssh` refuses a
+/// private key. The error names the file and the fix (`chmod 600 <path>`).
+pub fn refuse_key_open_to_others(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<(), SealError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & GROUP_AND_OTHERS_PERMISSIONS != 0 {
+        return Err(SealError::OpenToOthers {
+            path: path.to_path_buf(),
+            mode,
+        });
+    }
+    Ok(())
 }
 
 /// The subspace a value of version 2 is sealed for.
@@ -234,13 +267,18 @@ impl MemoryKey {
         })
     }
 
-    /// Loads the key at `path`, if the file exists.
+    /// Loads the key at `path`, if the file exists. A key file that the group or others
+    /// can read or write is refused ([`SealError::OpenToOthers`]).
     pub fn load(path: &Path) -> Result<Option<MemoryKey>, SealError> {
-        match std::fs::read(path) {
-            Ok(b) => MemoryKey::from_bytes(&b).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        let mut key_file = match std::fs::File::open(path) {
+            Ok(key_file) => key_file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        refuse_key_open_to_others(path, &key_file.metadata()?)?;
+        let mut key_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut key_file, &mut key_bytes)?;
+        MemoryKey::from_bytes(&key_bytes).map(Some)
     }
 
     /// Creates a new key file at `path` (mode 0600); fails if it exists.
@@ -541,6 +579,39 @@ mod tests {
         );
         std::fs::write(&path, b"short").unwrap();
         assert!(matches!(MemoryKey::load(&path), Err(SealError::BadKey)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_file_open_to_other_users_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sameroot-seal-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory.key");
+        let created = MemoryKey::create(&path).unwrap();
+        for open_mode in [0o640, 0o604, 0o620, 0o644, 0o666] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(open_mode)).unwrap();
+            let refusal = MemoryKey::load(&path).unwrap_err();
+            assert!(
+                matches!(refusal, SealError::OpenToOthers { mode, .. } if mode == open_mode),
+                "{open_mode:o}: {refusal}"
+            );
+            let message = refusal.to_string();
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert!(
+                message.contains(&format!("chmod 600 {}", path.display())),
+                "{message}"
+            );
+        }
+        for owner_only_mode in [0o600, 0o400] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(owner_only_mode))
+                .unwrap();
+            assert_eq!(
+                MemoryKey::load(&path).unwrap().unwrap().id(),
+                created.id(),
+                "{owner_only_mode:o}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
