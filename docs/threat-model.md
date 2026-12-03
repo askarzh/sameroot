@@ -21,6 +21,7 @@ visible**: who wrote, when, how much, and which certificates exist.
 | **A relay** | See that two endpoints talk, when, and how much; drop or delay traffic | Read or change it: iroh traffic is end-to-end encrypted (QUIC) |
 | **A malicious peer** | Withhold records, so you see an older state until an honest peer delivers them; send invalid records, which every node rejects; send forged tree nodes, which aren't walked; load a node within its limits (sessions, timeouts, outbox, fetches) | Make an invalid record count; make a node want records outside the root it announced |
 | **A stranger in an open-write database** (rules that let any key write its own subspace) | Write in their own subspace, which is listed apart by default | Write in someone else's subspace |
+| **A writer without the memory key** (any key that the rules let write a path, for example in the shared subspace of `public-shared`) | Write a plain value, which an agent reads with `encrypted: false` ([mcp.md](mcp.md)) | Write a value that opens as sealed, or under a hidden name of another writer |
 | **A delegated device or agent** | Write within its certificate's rights until it expires or is voided; read whatever its memory key opens | Write outside its rights; void certificates above it |
 | **Whoever holds the owner key** | Everything: delegate, void any certificate, start a successor | Change what other nodes already hold |
 
@@ -74,6 +75,17 @@ time, not by the claimed one.
 - With public discovery (design 0005 §7), the nodes of the Mainline DHT see the IP
   address of a node that reads or writes, and the key of the item. The key changes in
   each window and does not give the database id. The value is sealed.
+- In one window, all readers and writers of a database use the same key, and each round
+  also reads the previous window. Thus DHT nodes can group the IP addresses that use one
+  database in a window. They also see the size of the item and the time of its last
+  write (its `seq`). A node on a public address can become a server node of the DHT.
+- The endpoint publishes its relay URL under its endpoint id in the DNS service of n0
+  (the company behind iroh), and finds other endpoints there. That service sees which
+  endpoint ids are looked up. It does not see database ids.
+- `sameroot discover public off` stops new announcements. Peers in an open session keep
+  the flag until the session ends, and they can still name the node in their items.
+  Items already written stay readable for a party with the database id until the DHT
+  drops them.
 - A party with the database id finds each holder that announces, with the addresses
   of the writer of each item, and it can replace the item of a window. The cost is
   dials that fail, or no discovery in that window. A found holder is dialled blind.
