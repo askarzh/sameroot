@@ -4,6 +4,61 @@ How to run nodes, add devices and agents, revoke a key, and move to a successor
 database. The commands are those of the `sameroot` tool; each prints its own help
 (`sameroot` with no arguments).
 
+`samerootd --version`, `sameroot --version` and `sameroot-mcp --version` print the
+version of each binary. The first line of `sameroot status` gives the version of the
+running node.
+
+## A first mesh
+
+This example makes a database on machine A and replicates it on machine B. Do the
+steps in this order.
+
+1. Install `samerootd`, `sameroot` and `sameroot-mcp` on each machine, in a directory
+   on `PATH`. Use the release archives (see the README) or `cargo build --release`.
+2. On A, start the node and wait until it answers:
+
+   ```bash
+   samerootd &                                         # or the service below
+   until sameroot status >/dev/null 2>&1; do sleep 1; done
+   ```
+
+3. On A, create the owner key and the database, and print an invite:
+
+   ```bash
+   sameroot owner init
+   sameroot owner create-db notes      # the line "database <db>" gives the full id
+   sameroot invite                     # sameroot:join?v=1&db=…&id=…
+   ```
+
+   Keep the full database id. `owner delegate` needs it, not a prefix.
+4. On B, start the node, join with the invite, and wait until `status` lists the
+   database:
+
+   ```bash
+   samerootd &
+   until sameroot status >/dev/null 2>&1; do sleep 1; done
+   sameroot join 'sameroot:join?v=1&db=…&id=…'
+   until sameroot status | grep -q '^database '; do sleep 1; done
+   sameroot status                     # the line "device <key>" gives B's device key
+   ```
+
+5. On A, delegate B's device. On B, install the certificate:
+
+   ```bash
+   sameroot owner delegate <db> <B's device key> --name b    # on A: prints a certificate
+   sameroot cert add <certificate>                           # on B
+   ```
+
+6. For the agent memory, create the memory key on A and copy it to B:
+
+   ```bash
+   sameroot-mcp keygen                                 # on A
+   scp -p ~/.sameroot/memory.key B:.sameroot/memory.key
+   sameroot-mcp key-id                                 # on A and on B: the same id
+   ```
+
+A third machine joins in the same way, with an invite from A or from B.
+
 ## A node and its home
 
 `samerootd` keeps everything in its home, `$SAMEROOT_HOME` (default `~/.sameroot`,
@@ -16,15 +71,49 @@ mode 0700):
 | `store.redb` | The ledgers | Peers hold copies |
 | `blobs/` | Values by hash | Peers hold copies |
 | `memory.key` | The agent memory's key (`sameroot-mcp keygen`); the same on all your devices | Yes |
-| `peers`, `writecerts`, `agentcerts`, `agents/` | Who to dial, this node's certificates, its agents' keys | Rebuilt by re-joining and delegating |
+| `peers`, `writecerts`, `agentcerts` | Who to dial, this node's certificates, its agents' certificates | Rebuilt by re-joining and delegating |
+| `agents/<db>/<name>.key` | The certified keys of agents | No: the node makes a new key and certificate for the agent |
+| `agents/<origin>/<name>.shared.key` | The keys of agents in the shared subspace | Yes: they do not rotate |
 | `successors`, `late-done`, `delegated` | Succession bookkeeping | No |
 
 The owner key lives outside the node, in `$SAMEROOT_OWNER_HOME` (default
 `~/.sameroot-owner`). It creates databases, delegates devices and signs successions.
-Keep it on one machine and back it up: it is the identity of your data.
+It is the identity of your data.
 
 Keys are created with mode 0600 and are never replaced. A key file that can't be
-read stops the node instead of being regenerated.
+read stops the node instead of being regenerated. `sameroot` refuses an owner key, and
+`sameroot-mcp` refuses a memory key, when the group or other users can read or write
+the file. The error names the file; `chmod 600 <file>` repairs it.
+
+### Backups
+
+Peers hold copies of the ledgers and the values. No peer holds a copy of your keys.
+Back up these files:
+
+- **The memory key** (`memory.key`). Without it, nobody can read the sealed memory,
+  ever. No node and no peer can recover it.
+- **The owner key** (`owner.key` in `$SAMEROOT_OWNER_HOME`). Keep it where you choose,
+  for example on one machine and in an offline backup. The software does not copy,
+  sync or recover it. Without it, you cannot delegate a device, revoke with `--owner`,
+  or start a successor.
+- **The shared agent keys** (`agents/<origin>/<name>.shared.key`). They do not rotate.
+  When one is lost, the node makes a new key, and the agent writes under a new name
+  (`agents/<new key>/`). Its earlier keys stay under the old name.
+- **`device.key` and `endpoint.key`.** Without them the machine is a new device:
+  delegate it again, and add its new endpoint id to the allowlist of your relay.
+- **The relay configuration**, if you run your own relay: `relay.toml` with its
+  allowlist ([`deploy/relay`](../deploy/relay)).
+
+A re-join and a new delegation rebuild `peers`, `writecerts`, `agentcerts` and the
+certified agent keys under `agents/<db>/`. They do not rebuild the shared agent keys.
+
+To copy the memory key to another machine, keep its mode:
+
+```bash
+scp -p ~/.sameroot/memory.key B:.sameroot/memory.key   # -p keeps the mode 0600
+ssh B ls -l .sameroot/memory.key                       # -rw------- : mode 0600
+sameroot-mcp key-id                                    # run on both machines: the same id
+```
 
 ## Running it as a service
 
