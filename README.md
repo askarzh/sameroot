@@ -12,9 +12,9 @@ agents: Claude Code, Codex and Antigravity on different machines read and write 
 memory, encrypted with the owner's key. The name says the idea: nodes with the same
 root hold the same memory.
 
-> **Experimental.** A working prototype, running on four machines: two cloud servers,
-> a box behind NAT, and a laptop on a corporate network that reaches the others through
-> a relay. It has had no independent security review. The format isn't frozen: an
+> **Experimental.** A working prototype that runs every day on the author's machines
+> in different networks, also through a relay where a network allows only TCP 443. It
+> has had no independent security review. The format isn't frozen: an
 > upgrade may need new databases. Anyone who knows a database's id can read its
 > metadata; see the [threat model](docs/threat-model.md).
 
@@ -97,6 +97,7 @@ later):
 ```bash
 cargo build --release -p samerootd -p sameroot -p sameroot-mcp
 target/release/samerootd &                       # machine A: the node (state in ~/.sameroot)
+until target/release/sameroot status >/dev/null 2>&1; do sleep 1; done
 target/release/sameroot owner init               # the owner key, kept outside the node
 target/release/sameroot owner create-db notes    # prints the database id; this node may write in it
 target/release/sameroot put notes/hello "hi"
@@ -105,7 +106,9 @@ target/release/sameroot invite                   # → sameroot:join?v=1&db=…&
 
 ```bash
 target/release/samerootd &                       # machine B
-target/release/sameroot join 'sameroot:join?v=1&db=…'
+until target/release/sameroot status >/dev/null 2>&1; do sleep 1; done
+target/release/sameroot join 'sameroot:join?v=1&db=…&id=…'   # the whole invite that A printed
+until target/release/sameroot status | grep -q '^database '; do sleep 1; done
 target/release/sameroot list --all               # A's note, signed by A's device
 target/release/sameroot status                   # the same fingerprint as on A, and B's device key
 ```
@@ -151,7 +154,7 @@ through n0's public relays.
 - Use a throwaway database, and machines (or virtual machines) where you can delete
   `~/.sameroot` afterwards.
 - Use the same release on every machine.
-- Use v0.2.0 or later: it has `sameroot offline` (demonstration 2) and public
+- Use v0.2.1 or later: it has `sameroot offline` (demonstration 2) and public
   discovery.
 - The agent steps use Claude Code. Any MCP client works; [docs/mcp.md](docs/mcp.md)
   shows Codex and Antigravity.
@@ -214,9 +217,13 @@ until sameroot status >/dev/null 2>&1; do sleep 1; done
    `agent-b`, `agent-c`):
 
    ```bash
-   claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=agent-b \
+   AGENT=agent-b                   # agent-a on A, agent-c on C
+   claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=$AGENT \
      -- "$(command -v sameroot-mcp)"
    ```
+
+   Then start a new Claude Code session on that machine, so that it loads the server.
+   `/mcp` lists `sameroot`, and `memory_status` shows the key id of step 4.
 
 6. On B, wait until B has a session with A and with C. B knows C only because A told
    it (`exchange`):
@@ -230,8 +237,9 @@ until sameroot status >/dev/null 2>&1; do sleep 1; done
 8. In Claude Code on B, ask: "Use memory_set to store `demo/greeting` with the value
    `hello from B`."
 9. In Claude Code on C, ask: "Use memory_get to read `demo/greeting`, then
-   memory_provenance for it." The value is `hello from B`. The provenance names the
-   signer, the key of agent-b, and the time of the write.
+   memory_provenance for it." The value is `hello from B`. The provenance gives the
+   signer (the key of agent-b, in hex; `sameroot certs` on B shows it as the subject of
+   agent-b's certificate) and the time of the write.
 10. On B and on C, run `sameroot status`. The `state` of the database is the same on
     both machines.
 11. On A, start the node again (`samerootd 2>>/tmp/samerootd.log &`). Within about
@@ -241,7 +249,7 @@ until sameroot status >/dev/null 2>&1; do sleep 1; done
 ### 2. Two agents write apart, then agree
 
 This demonstration uses the mesh of demonstration 1, with all three nodes running. It
-needs `sameroot offline` (v0.2.0 or later). The clocks of the machines must be
+needs `sameroot offline` (v0.2.1 or later). The clocks of the machines must be
 correct, because the newest write wins.
 
 1. On B, take the node apart:
@@ -266,8 +274,10 @@ correct, because the newest write wins.
 
 ### Joining with the database id only
 
-With public discovery (v0.2.0 or later), a machine joins with the database id
-only. The holders announce the database in the public BitTorrent Mainline DHT.
+With public discovery (v0.2.1 or later), a machine joins with the database id
+only. The holders announce the database in the public BitTorrent Mainline DHT. The
+DHT works over UDP: both machines need outbound UDP. On a network without it, join
+with a whole invite (`…&id=…`) instead.
 
 ```bash
 sameroot discover public on                  # on a holder, for example A
@@ -277,8 +287,9 @@ until sameroot status | grep -q '^database '; do sleep 5; done
 ```
 
 While it waits, `sameroot status` on the new machine shows a `joining` line. The DHT
-is public and slow, so this can take from seconds to some minutes. Turn it off again
-with `sameroot discover public off` on the holder. See
+is public and slow, so this can take from seconds to some minutes. To stop waiting,
+run `sameroot join --cancel <id>` on the new machine (v0.2.2 or later). Turn public
+discovery off again with `sameroot discover public off` on the holder. See
 [operations](docs/operations.md#public-discovery) for what the DHT sees.
 
 **Clean up.** On each machine, stop the node (`pkill -x samerootd`), remove the
@@ -322,8 +333,8 @@ else.
   Claude Code, Codex, Antigravity or any MCP client, with values encrypted and key
   names hidden. With `SAMEROOT_SUBSPACE=shared`, each agent writes under its own name
   in the shared subspace, and the rules of the database apply to each agent.
-- **Operations:** systemd user services, a LaunchAgent on macOS, and a relay of our
-  own for networks that allow only TCP 443.
+- **Operations:** systemd user services (a LaunchAgent on macOS works the same way),
+  and a relay of our own for networks that allow only TCP 443.
 
 Not yet:
 - incremental state: the first read after a write recomputes the state;
