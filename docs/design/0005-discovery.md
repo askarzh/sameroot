@@ -287,22 +287,39 @@ before is tried once more, after a new read.
 1. It reads the items of this window and of the window before.
 2. It adds the ids that it does not know to the known peers, with the source `public`.
    It dials them with the blind opening. A known peer from `public` is always dialled
-   with the blind opening.
-3. It writes its own item when no item of this window names it.
+   with the blind opening. An item never replaces a known contact; it can only give a
+   relay or addresses to a contact with the endpoint id only. A peer from `public`
+   that gives no session within 3 windows **(call)** leaves the known peers, so that a
+   false id is not dialled forever.
+3. It writes its own item when no item of this window names it. Right before the
+   write, it checks again that the node is online and that the setting is still on.
+   After the write, it reads the item once more. Two first writes in one window can
+   both seem to succeed, and the DHT keeps only the higher sequence number. When the
+   item does not name the node, the node merges and writes once more.
 
 The first round comes at once, when the setting goes on, a pending join starts, or the
-node starts. A round that fails comes again after a quarter of a window.
+node starts. The next round comes in the window after the window that the round read
+and wrote, so a round that ended late does not skip a window. A round that fails comes
+again after a quarter of a window. A round that stops because the node went offline
+does not count. `sameroot offline on` stops the DHT client, and an offline node never
+reads or writes the DHT.
 
 One item for each window is sufficient: a new node needs only one holder that answers,
 and the exchange (§5) gives it the others.
 
 **A join with the database id only.** The invite gets a short form with no endpoint:
 `sameroot:join?v=1&db=<hex>`. `sameroot join` with that form stores a pending join. The
-node then reads the DHT for that database, one time in each window, and it dials the
-holders that it finds with the blind opening. The first session brings the genesis, as a
-join brings it today (`needGenesis`). Rules **(call)**:
+node then reads the DHT for that database at once, and again after 15 s while it finds
+no holder. Each further wait is twice as long, up to a quarter of a window (150 s). It
+dials the holders that it finds with the blind opening. A holder whose dial fails waits
+15 s, then twice as long after each further failure. The first session brings the
+genesis, as a join brings it today (`needGenesis`). Rules **(call)**:
 
 - A pending join reads the DHT. It writes nothing.
+- A session that does not bring the genesis within 30 s after `hello` ends, so that a
+  party with the database id cannot hold the session slots of a pending join.
+- `sameroot join --cancel <id>` ends a pending join. A new join of the same database
+  starts the waits again from 15 s.
 - A node announces a database only when it holds the genesis and public discovery is on
   for that database on that node.
 - After the first session, the pending join is an ordinary database. Public discovery
@@ -403,6 +420,10 @@ Each step is a separate piece of work with its own pull request.
      in the windows around now while public discovery is off, and none while it is on
      and the node is offline; online again, an item that shows neither the database id
      nor the endpoint id.
+   - `an_offline_node_stops_its_dht_client_and_its_waiting_join_reads_nothing` and
+     `a_waiting_join_can_be_cancelled_and_started_again`.
+   - `sameroot-sync/tests/genesis_deadline.rs`: a session that lacks the genesis ends
+     when the genesis does not come in time.
    - `samerootd/src/public.rs`: the keys of a window, the seal (a party without the
      database id cannot open an item), the encoding and the trim to 1000 bytes, and a
      write, a replacement and a refusal on a local test network.

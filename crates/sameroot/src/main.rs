@@ -41,6 +41,8 @@ node:
   join <invite>                   replicate a database through a peer, or, with the
                                   short form, through the holders that announce it
                                   in the public DHT
+  join --cancel <db id>           stop a join with the database id only that still
+                                  waits (an id prefix will do)
   peers                           the known holders of the database, and how each
                                   was found
   discover public [on|off]        announce the database in the public DHT and find
@@ -62,7 +64,8 @@ node:
                                   --total drops everything under it. Signed by this
                                   node's device, or by the owner key with --owner.
                                   Without --yes it only shows the plan.
-options: --db <id-prefix>  (needed when the node holds several databases)
+options: --db <id-prefix>  (needed when the node holds several databases; not with
+                            owner create-db)
          --shared works only with put, get, del and list
 
 owner (the owner key stays out of the node):
@@ -306,6 +309,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     if shared && !matches!(a.first().copied(), Some("put" | "get" | "del" | "list")) {
         return Err("--shared works only with put, get, del and list".into());
+    }
+    if db.is_some() && a.starts_with(&["owner", "create-db"]) {
+        return Err(
+            "owner create-db: --db does not apply, the new database gets an id of its own".into(),
+        );
     }
     match a.as_slice() {
         ["--version"] => println!("sameroot {}", sameroot_rpc::build_version()),
@@ -553,6 +561,16 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 );
             }
         }
+        ["join", "--cancel", pending] => {
+            let mut m = request("join.cancel");
+            m.insert("db", Value::Text((*pending).into()));
+            let r = rpc(m)?;
+            println!(
+                "the join of {} is cancelled",
+                short(r.text("db").unwrap_or("?"), 16)
+            );
+        }
+        ["join", "--cancel", ..] => return Err("usage: sameroot join --cancel <db id>".into()),
         ["join", invite] => {
             let mut m = request("join");
             m.insert("invite", Value::Text((*invite).into()));
@@ -1035,7 +1053,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The keys of `--writers`: a comma list of distinct public keys in hex.
+/// The keys of `--writers`: a comma list of at least one public key in hex, each
+/// once.
 fn parse_writers(list: &str) -> Result<Vec<PublicKey>, String> {
     let keys = list
         .split(',')
@@ -1043,6 +1062,9 @@ fn parse_writers(list: &str) -> Result<Vec<PublicKey>, String> {
         .filter(|k| !k.is_empty())
         .map(|k| PublicKey::from_hex(k).ok_or_else(|| format!("--writers: bad key {k}")))
         .collect::<Result<Vec<_>, _>>()?;
+    if keys.is_empty() {
+        return Err("--writers: give at least one key".into());
+    }
     let mut seen = std::collections::HashSet::new();
     if let Some(repeated) = keys.iter().find(|k| !seen.insert(k.0)) {
         return Err(format!(
@@ -1255,6 +1277,37 @@ mod tests {
         }
         let refusal = run_words(&["get", "notes/a", "--shared", "--subspace", "ab"]).unwrap_err();
         assert!(refusal.starts_with("usage: sameroot get"), "{refusal}");
+    }
+
+    #[test]
+    fn create_db_refuses_db_and_an_empty_writers_list() {
+        let run_words = |words: &[&str]| run(words.iter().map(|w| w.to_string()).collect());
+        let refusal = run_words(&["owner", "create-db", "notes", "--db", "abcd"]).unwrap_err();
+        assert!(refusal.contains("--db does not apply"), "{refusal}");
+        let refusal = run_words(&["--db", "abcd", "owner", "create-db", "notes"]).unwrap_err();
+        assert!(refusal.contains("--db does not apply"), "{refusal}");
+        for empty in ["", ",", " , "] {
+            let refusal = create_db_options(&["--access", "writers", "--writers", empty])
+                .err()
+                .unwrap_or_default();
+            assert!(refusal.contains("at least one key"), "{empty:?}: {refusal}");
+            assert!(
+                create_db_options(&["--writers", empty]).is_err(),
+                "{empty:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_cancel_needs_exactly_one_id() {
+        let run_words = |words: &[&str]| run(words.iter().map(|w| w.to_string()).collect());
+        for command in [&["join", "--cancel"][..], &["join", "--cancel", "ab", "cd"]] {
+            let refusal = run_words(command).unwrap_err();
+            assert!(
+                refusal.starts_with("usage: sameroot join --cancel"),
+                "{refusal}"
+            );
+        }
     }
 
     #[test]

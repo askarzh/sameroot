@@ -79,7 +79,7 @@ struct Ctx {
 struct SelectedDatabase {
     /// The origin of the database's succession chain: values are sealed for it.
     origin: [u8; 32],
-    /// The subspace this node writes in (`writesAs`), when the node told it.
+    /// The subspace this node writes in (`writesAs`), as the node told it last.
     writes_as: Option<SealedSubspace>,
 }
 
@@ -220,20 +220,37 @@ impl Ctx {
     }
 
     /// The subspace that a write goes to: the shared subspace in shared mode,
-    /// otherwise the `writesAs` of the selected database.
+    /// otherwise the subspace that the node writes in now. The node is asked before
+    /// each sealed write (`write.subspace`), so that a change of the write identity
+    /// since the last write (e.g. a certificate was added) is in the first commit. A
+    /// node without that request gives its `status` again instead.
     fn write_subspace(&self, rpc: Rpc) -> Result<SealedSubspace, String> {
         if self.shared {
             return Ok(SealedSubspace::Shared);
         }
-        self.selected_database(rpc)?.writes_as.ok_or_else(|| {
+        self.selected_database(rpc)?;
+        let asked = match rpc(request("write.subspace")) {
+            Ok(answer) => answer
+                .text("writesAs")
+                .and_then(|text| text.parse::<SealedSubspace>().ok()),
+            Err(e) if e.starts_with("unknown op") => {
+                *self.db.borrow_mut() = None;
+                self.selected_database(rpc)?.writes_as
+            }
+            Err(e) => return Err(e),
+        };
+        let subspace = asked.ok_or_else(|| {
             "the node did not tell the subspace it writes in (`writesAs`), so values can't be \
              sealed for it: update samerootd"
                 .to_owned()
-        })
+        })?;
+        self.note_write_subspace(subspace);
+        Ok(subspace)
     }
 
     /// Takes the subspace that the node reports for a write as the one it writes in,
-    /// when it is not the one known before (e.g. a certificate was added since).
+    /// when it is not the one known before (e.g. a certificate was added between the
+    /// question and the write).
     fn note_write_subspace(&self, written_in: SealedSubspace) {
         if let Some(selected) = self.db.borrow_mut().as_mut() {
             selected.writes_as = Some(written_in);
@@ -862,6 +879,9 @@ mod tests {
         shared_writes: RefCell<u32>,
         deleted_paths: RefCell<Vec<String>>,
         signer: RefCell<String>,
+        answers_write_subspace: bool,
+        puts: RefCell<u32>,
+        status_calls: RefCell<u32>,
     }
 
     impl Fake {
@@ -873,6 +893,9 @@ mod tests {
                 shared_writes: RefCell::new(0),
                 deleted_paths: RefCell::new(Vec::new()),
                 signer: RefCell::new("aa".into()),
+                answers_write_subspace: true,
+                puts: RefCell::new(0),
+                status_calls: RefCell::new(0),
             }
         }
 
@@ -897,6 +920,7 @@ mod tests {
             let mut out = sameroot_rpc::ok();
             match req.text("op").unwrap_or("") {
                 "put" => {
+                    *self.puts.borrow_mut() += 1;
                     let p = req.text("path").unwrap().to_owned();
                     let subspace = if req.flag("shared") == Some(true) {
                         *self.shared_writes.borrow_mut() += 1;
@@ -941,11 +965,16 @@ mod tests {
                     self.store.borrow_mut().remove(path);
                 }
                 "status" => {
+                    *self.status_calls.borrow_mut() += 1;
                     let mut db = Map::new();
                     db.insert("id", Value::Text(DB_HEX.into()))
                         .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                     out.insert("device", Value::Text("dd".into()))
                         .insert("databases", Value::Array(vec![Value::Map(db)]));
+                }
+                "write.subspace" if self.answers_write_subspace => {
+                    out.insert("db", Value::Text(DB_HEX.into()))
+                        .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                 }
                 "agent.key" => {
                     out.insert("key", Value::Text(AGENT_HEX.into()));
@@ -1215,6 +1244,41 @@ mod tests {
             c.db.borrow().unwrap().writes_as,
             Some(OWNER_HEX.parse().unwrap())
         );
+        assert_eq!(
+            call(&c, &rpc, "memory_get", json!({ "key": "b" }))["value"],
+            json!(2)
+        );
+    }
+
+    #[test]
+    fn a_changed_write_subspace_is_in_the_first_commit() {
+        let f = Fake::new();
+        *f.writes_as.borrow_mut() = DEVICE_HEX.into();
+        let rpc = |m| f.call(m);
+        let c = ctx(Some(MemoryKey::from_bytes(&[4; 32]).unwrap()), true, false);
+        call(&c, &rpc, "memory_set", json!({ "key": "a", "value": 1 }));
+        assert_eq!(*f.puts.borrow(), 1);
+        *f.writes_as.borrow_mut() = OWNER_HEX.into();
+        call(&c, &rpc, "memory_set", json!({ "key": "b", "value": 2 }));
+        assert_eq!(*f.puts.borrow(), 2, "no value sealed for a stale subspace");
+        assert_eq!(*f.status_calls.borrow(), 1, "the light request is enough");
+        assert_eq!(
+            call(&c, &rpc, "memory_get", json!({ "key": "b" }))["value"],
+            json!(2)
+        );
+    }
+
+    #[test]
+    fn a_node_without_the_write_subspace_request_gives_its_status_before_each_sealed_write() {
+        let mut f = Fake::new();
+        f.answers_write_subspace = false;
+        *f.writes_as.borrow_mut() = DEVICE_HEX.into();
+        let rpc = |m| f.call(m);
+        let c = ctx(Some(MemoryKey::from_bytes(&[4; 32]).unwrap()), true, false);
+        call(&c, &rpc, "memory_set", json!({ "key": "a", "value": 1 }));
+        *f.writes_as.borrow_mut() = OWNER_HEX.into();
+        call(&c, &rpc, "memory_set", json!({ "key": "b", "value": 2 }));
+        assert_eq!(*f.puts.borrow(), 2, "no value sealed for a stale subspace");
         assert_eq!(
             call(&c, &rpc, "memory_get", json!({ "key": "b" }))["value"],
             json!(2)

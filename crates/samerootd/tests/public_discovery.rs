@@ -246,6 +246,108 @@ fn a_node_with_public_discovery_off_or_offline_writes_nothing_to_the_dht() {
     }
 }
 
+fn last_read_of_pending_join(node: &Daemon, db: &Digest) -> Option<u64> {
+    node.call(request("status"))
+        .list("pendingJoins")
+        .unwrap_or(&[])
+        .iter()
+        .find_map(|p| match p {
+            Value::Map(p) if p.text("db") == Some(db.to_hex().as_str()) => p.uint("lastRead"),
+            _ => None,
+        })
+}
+
+fn cancel_join(node: &Daemon, id: &str) -> Result<Map, String> {
+    let mut m = request("join.cancel");
+    m.insert("db", Value::Text(id.to_owned()));
+    let answer = node.try_call(m).map_err(|e| e.to_string())?;
+    match answer.flag("ok") {
+        Some(true) => Ok(answer),
+        _ => Err(answer.text("error").unwrap_or("").to_owned()),
+    }
+}
+
+#[test]
+fn an_offline_node_stops_its_dht_client_and_its_waiting_join_reads_nothing() {
+    let dht = LocalDht::start();
+    let mut b = dht.node();
+    b.start();
+    let nobody_announces = Digest([0x73; 32]);
+    b.join(format!(
+        "sameroot:join?v=1&db={}",
+        nobody_announces.to_hex()
+    ));
+    wait_for(
+        "the waiting join reads the DHT",
+        30,
+        || last_read_of_pending_join(&b, &nobody_announces).is_some(),
+        &[&b],
+    );
+
+    set_offline(&b, true);
+    wait_for(
+        "the DHT client stops",
+        10,
+        || {
+            b.log()
+                .contains("the DHT client stopped, the node is offline")
+        },
+        &[&b],
+    );
+    let read_before = last_read_of_pending_join(&b, &nobody_announces);
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(
+        last_read_of_pending_join(&b, &nobody_announces),
+        read_before,
+        "an offline node read the DHT"
+    );
+    assert!(pending_joins(&b).contains(&nobody_announces.to_hex()));
+
+    set_offline(&b, false);
+    wait_for(
+        "the waiting join reads again once the node is online",
+        30,
+        || last_read_of_pending_join(&b, &nobody_announces) != read_before,
+        &[&b],
+    );
+}
+
+#[test]
+fn a_waiting_join_can_be_cancelled_and_started_again() {
+    let mut b = Daemon::new();
+    b.env.push((
+        "SAMEROOT_DHT_BOOTSTRAP".to_owned(),
+        "127.0.0.1:9".to_owned(),
+    ));
+    b.start();
+    let (first, second) = (Digest([0x74; 32]), Digest([0x75; 32]));
+    for db in [first, second] {
+        b.join(format!("sameroot:join?v=1&db={}", db.to_hex()));
+    }
+    assert_eq!(pending_joins(&b).len(), 2);
+
+    let ambiguous = cancel_join(&b, "7").unwrap_err();
+    assert!(ambiguous.contains("several pending joins"), "{ambiguous}");
+    let cancelled = cancel_join(&b, &first.to_hex()[..12]).unwrap();
+    assert_eq!(cancelled.text("db"), Some(first.to_hex().as_str()));
+    assert_eq!(pending_joins(&b), vec![second.to_hex()]);
+    let again = cancel_join(&b, &first.to_hex()).unwrap_err();
+    assert!(again.contains("no pending join"), "{again}");
+    assert!(cancel_join(&b, "").is_err());
+
+    b.join(format!("sameroot:join?v=1&db={}", first.to_hex()));
+    assert!(pending_joins(&b).contains(&first.to_hex()));
+    cancel_join(&b, &first.to_hex()).unwrap();
+    cancel_join(&b, &second.to_hex()).unwrap();
+    assert!(pending_joins(&b).is_empty());
+    assert!(
+        std::fs::read_to_string(b.home.join("pending"))
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    );
+}
+
 fn iroh_endpoint_bytes(node: &Daemon) -> [u8; 32] {
     let endpoint: iroh::EndpointId = node
         .call(request("status"))
