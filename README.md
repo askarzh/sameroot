@@ -162,7 +162,7 @@ through n0's public relays.
 **On each machine, install the binaries and start the node:**
 
 ```bash
-VERSION=v0.2.2                     # the tag of the latest release
+VERSION=v0.2.3                     # the tag of the latest release
 TARGET=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
 curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE
