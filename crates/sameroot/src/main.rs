@@ -13,8 +13,9 @@ use sameroot_core::hash::{hex, unhex};
 use sameroot_core::ledger::{Kind, Trie};
 use sameroot_core::succession::{self, Carried, Cut};
 use sameroot_core::{
-    Area, Cert, Digest, Genesis, Keep, NegateRight, Op, Path, PublicKey, Resolution, Rule,
-    SecretKey, SignedCert, SignedGenesis, Subspace, Void, now_ms,
+    Area, AskedKey, Cert, Digest, Genesis, Keep, NegateRight, Op, Path, PublicKey, ReadProof,
+    ReadVerdict, Resolution, Rule, SecretKey, SignedCert, SignedGenesis, Subspace, Void, now_ms,
+    verify_read,
 };
 use sameroot_rpc::{Fields, request};
 
@@ -23,7 +24,8 @@ const USAGE: &str = "usage: sameroot <command>
   --version                       the version of this tool
 
 node:
-  status                          node version, databases, peers, state hashes,
+  status                          node version, databases, peers, state hashes
+                                  (the full ledger root on the root: line),
                                   write errors
   put <path> <value> [--shared]   write (signed by this node's device key);
                                   --shared: in the shared subspace
@@ -31,6 +33,12 @@ node:
                                   read the current value (--shared: in the shared
                                   subspace)
   del <path> [--shared]           delete (a signed tombstone)
+  prove <path> [--subspace <hex>|--shared] [--root <hex>]
+                                  check the current entry here, without trusting
+                                  the node: genesis, certificates, rules,
+                                  signature, record id, value, and the proof of
+                                  inclusion against --root (default: the node's
+                                  root). The exit code is 1 when a check fails
   negate <entry-id>               negate one entry (it stays in the ledger, loses its effect)
   list [prefix] [--all|--shared]  list current values in this node's subspace
                                   (--all: every subspace, strangers' included;
@@ -66,7 +74,7 @@ node:
                                   Without --yes it only shows the plan.
 options: --db <id-prefix>  (needed when the node holds several databases; not with
                             owner create-db)
-         --shared works only with put, get, del and list
+         --shared works only with put, get, del, list and prove
 
 owner (the owner key stays out of the node):
   owner init                      create the owner key
@@ -257,6 +265,110 @@ fn print_entry(e: &Map) {
     }
 }
 
+/// The lines that `sameroot prove` prints for a verdict: the entry, the root, one line
+/// for each check, the failures, and the value only when every check passes.
+fn prove_report(
+    verdict: &ReadVerdict,
+    read_proof: &ReadProof,
+    root_given: bool,
+    proof_size: usize,
+) -> Vec<String> {
+    let header = &verdict.entry.header;
+    let hex_or_unknown = |text: Option<String>| text.unwrap_or_else(|| "?".to_owned());
+    let subspace = match header.subspace {
+        Subspace::Owner(key) => key.to_hex(),
+        Subspace::Shared => "shared".to_owned(),
+    };
+    let chain = if verdict.certificates.is_empty() {
+        "no certificates: the signer is the chain root".to_owned()
+    } else {
+        verdict
+            .certificates
+            .iter()
+            .map(|c| {
+                c.cert
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| short(&c.cert.subject.to_hex(), 16).to_owned())
+            })
+            .collect::<Vec<_>>()
+            .join(" <- ")
+    };
+    let mut lines = vec![
+        format!("key       {} · subspace {subspace}", header.path.display()),
+        format!("record    {}", verdict.record_id.to_hex()),
+        format!("signer    {} · ts {}", header.signer.to_hex(), header.ts),
+        format!(
+            "database  {}",
+            hex_or_unknown(verdict.database.map(|d| d.to_hex()))
+        ),
+        format!(
+            "owner     {}",
+            hex_or_unknown(verdict.owner.map(|k| k.to_hex()))
+        ),
+        format!(
+            "chain     {chain}{}",
+            if verdict.delegated_by_owner() {
+                " · delegated by the owner"
+            } else {
+                ""
+            }
+        ),
+        format!(
+            "root      {} ({})",
+            verdict.root.to_hex(),
+            if root_given {
+                "given with --root"
+            } else {
+                "the node's root"
+            }
+        ),
+    ];
+    if verdict.root != read_proof.root {
+        lines.push(format!(
+            "          the node's root differs: {}",
+            read_proof.root.to_hex()
+        ));
+    }
+    lines.push(format!(
+        "proof     {proof_size} bytes · the node holds {} records",
+        read_proof.count
+    ));
+    let checks = &verdict.checks;
+    for (name, passed) in [
+        ("genesis", checks.genesis),
+        ("certificates", checks.certificates),
+        ("rules", checks.rules),
+        ("entry signature", checks.entry_signature),
+        ("record id", checks.record_id),
+        ("value", checks.value),
+        ("key", checks.key),
+        ("inclusion", checks.inclusion),
+    ] {
+        lines.push(format!(
+            "check     {name:<16} {}",
+            if passed { "ok" } else { "FAILED" }
+        ));
+    }
+    lines.extend(verdict.failures.iter().map(|f| format!("failure   {f}")));
+    lines.push(format!(
+        "verified  {}",
+        if verdict.verified() { "yes" } else { "no" }
+    ));
+    if verdict.verified()
+        && let Some(value) = &verdict.value
+    {
+        lines.push(format!(
+            "value     {}",
+            match sameroot_seal::sealed_key_id(value) {
+                Some(key_id) => format!("[sealed · key {key_id} · {} bytes]", value.len()),
+                None => String::from_utf8_lossy(value).into_owned(),
+            }
+        ));
+    }
+    lines
+}
+
 /// The problems that the node reports for a database in `status`, one line each: the
 /// reason it cannot write, and values whose blob has another size than their record
 /// states.
@@ -306,9 +418,23 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         None => false,
     };
+    let chosen_root = match flag(&mut args, "--root") {
+        Some(text) => Some(
+            Digest::from_hex(&text.to_ascii_lowercase()).ok_or("--root must be 64 hex digits")?,
+        ),
+        None => None,
+    };
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
-    if shared && !matches!(a.first().copied(), Some("put" | "get" | "del" | "list")) {
-        return Err("--shared works only with put, get, del and list".into());
+    if shared
+        && !matches!(
+            a.first().copied(),
+            Some("put" | "get" | "del" | "list" | "prove")
+        )
+    {
+        return Err("--shared works only with put, get, del, list and prove".into());
+    }
+    if chosen_root.is_some() && a.first().copied() != Some("prove") {
+        return Err("--root works only with prove".into());
     }
     if db.is_some() && a.starts_with(&["owner", "create-db"]) {
         return Err(
@@ -406,6 +532,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 if let Some(rules) = d.text("rules") {
                     println!("          rules: {rules}");
                 }
+                if let Some(root) = d.text("state") {
+                    println!("          root: {root}");
+                }
                 for problem in database_problems(d) {
                     println!("          {problem}");
                 }
@@ -460,6 +589,58 @@ fn run(args: Vec<String>) -> Result<(), String> {
             match rpc(m)?.get("entry") {
                 Some(Value::Map(e)) => print_entry(e),
                 _ => println!("(not found)"),
+            }
+        }
+        ["prove", path, rest @ ..] => {
+            let mut m = with_db(request("prove"));
+            m.insert("path", Value::Text((*path).into()));
+            let asked_subspace = match (rest, shared) {
+                ([], false) => None,
+                ([], true) => {
+                    m.insert("subspace", Value::Text("shared".into()));
+                    Some(Subspace::Shared)
+                }
+                (["--subspace", key], false) => {
+                    m.insert("subspace", Value::Text((*key).into()));
+                    Some(Subspace::Owner(
+                        PublicKey::from_hex(key).ok_or("bad subspace")?,
+                    ))
+                }
+                _ => {
+                    return Err(
+                        "usage: sameroot prove <path> [--subspace <hex>|--shared] [--root <hex>]"
+                            .into(),
+                    );
+                }
+            };
+            let asked = AskedKey {
+                database: db.as_deref().and_then(Digest::from_hex),
+                subspace: asked_subspace,
+                path: Path::parse(path).ok_or("bad path")?,
+            };
+            let answer = rpc(m)?;
+            let Some(Value::Map(_)) = answer.get("entry") else {
+                println!("(not found)");
+                return Ok(());
+            };
+            let proof_bytes = answer
+                .bytes("proof")
+                .ok_or("the node sent an entry without a proof")?;
+            let read_proof = ReadProof::decode(proof_bytes)
+                .map_err(|e| format!("the node's proof does not decode: {e}"))?;
+            let root = chosen_root.unwrap_or(read_proof.root);
+            let verdict = verify_read(&read_proof, &root, &asked)
+                .map_err(|e| format!("the node's entry does not decode: {e}"))?;
+            for line in prove_report(
+                &verdict,
+                &read_proof,
+                chosen_root.is_some(),
+                proof_bytes.len(),
+            ) {
+                println!("{line}");
+            }
+            if !verdict.verified() {
+                return Err("not verified: see the failed checks".into());
             }
         }
         ["negate", target] => {
@@ -1277,6 +1458,81 @@ mod tests {
         }
         let refusal = run_words(&["get", "notes/a", "--shared", "--subspace", "ab"]).unwrap_err();
         assert!(refusal.starts_with("usage: sameroot get"), "{refusal}");
+        let refusal = run_words(&["prove", "notes/a", "--root", "abc"]).unwrap_err();
+        assert!(refusal.contains("64 hex digits"), "{refusal}");
+        let refusal = run_words(&["get", "notes/a", "--root", &"ab".repeat(32)]).unwrap_err();
+        assert!(
+            refusal.contains("--root works only with prove"),
+            "{refusal}"
+        );
+        let refusal = run_words(&["prove", "notes/a", "--shared", "--subspace", "ab"]).unwrap_err();
+        assert!(refusal.starts_with("usage: sameroot prove"), "{refusal}");
+    }
+
+    fn greeting_proof() -> (ReadProof, AskedKey) {
+        let owner = SecretKey::from_seed([0x21; 32]);
+        let mut genesis = Genesis::new(
+            "demo",
+            owner.public(),
+            sameroot_core::logic::presets::own_subspace(),
+            1,
+        );
+        genesis.nonce = [0; 16];
+        let genesis = genesis.sign(&owner);
+        let path = Path::from_strs(["demo", "greeting"]);
+        let entry = sameroot_core::Header {
+            db: genesis.id(),
+            subspace: Subspace::Owner(owner.public()),
+            path: path.clone(),
+            op: Op::Put,
+            ts: 7,
+            exp: None,
+            value_size: 5,
+            value_hash: sameroot_core::value_hash(b"hello"),
+            target: None,
+            signer: owner.public(),
+            cert: None,
+            work: 0,
+        }
+        .sign(&owner);
+        let trie = Trie::build([(Kind::Entry, entry.id())]);
+        let read_proof = ReadProof {
+            record_id: entry.id(),
+            entry: entry.encode(),
+            value: Some(b"hello".to_vec()),
+            certificates: Vec::new(),
+            genesis: genesis.encode(),
+            root: trie.root(),
+            count: 1,
+            inclusion: trie.prove(&entry.id()),
+        };
+        let asked = AskedKey {
+            database: Some(genesis.id()),
+            subspace: Some(Subspace::Owner(owner.public())),
+            path,
+        };
+        (read_proof, asked)
+    }
+
+    #[test]
+    fn prove_prints_every_check_and_the_value_only_when_verified() {
+        let (read_proof, asked) = greeting_proof();
+        let verdict = verify_read(&read_proof, &read_proof.root, &asked).unwrap();
+        let report = prove_report(&verdict, &read_proof, false, 100);
+        assert_eq!(report.iter().filter(|l| l.starts_with("check ")).count(), 8);
+        assert!(report.iter().all(|l| !l.contains("FAILED")));
+        assert!(report.contains(&"verified  yes".to_owned()));
+        assert!(report.contains(&"value     hello".to_owned()));
+        assert!(report.iter().any(|l| l.contains("the node's root)")));
+
+        let mut other_root = read_proof.root;
+        other_root.0[31] ^= 1;
+        let verdict = verify_read(&read_proof, &other_root, &asked).unwrap();
+        let report = prove_report(&verdict, &read_proof, true, 100);
+        assert!(report.contains(&"check     inclusion        FAILED".to_owned()));
+        assert!(report.contains(&"verified  no".to_owned()));
+        assert!(report.iter().any(|l| l.contains("the node's root differs")));
+        assert!(report.iter().all(|l| !l.starts_with("value")));
     }
 
     #[test]

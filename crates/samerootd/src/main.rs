@@ -61,8 +61,9 @@ use sameroot_core::ledger::{Kind, Trie};
 use sameroot_core::resolve::Resolved;
 use sameroot_core::succession;
 use sameroot_core::{
-    Area, Cert, Digest, Header, Keep, Op, Path, PublicKey, SecretKey, SignedCert, SignedEntry,
-    SignedForward, SignedGenesis, SignedVoid, Subspace, Void, VoidTarget, now_ms, value_hash,
+    Area, Cert, Digest, Header, Keep, Op, Path, PublicKey, ReadProof, SecretKey, SignedCert,
+    SignedEntry, SignedForward, SignedGenesis, SignedVoid, Subspace, Void, VoidTarget, now_ms,
+    value_hash,
 };
 use sameroot_rpc::{Fields, Invite, JoinInvite, err, ok};
 use sameroot_store::{Outcome, Store};
@@ -2255,6 +2256,59 @@ impl Node {
         Value::Map(m)
     }
 
+    /// The current entry of the key that a `get` or `prove` request names: `path`, in
+    /// `subspace` (`shared`, a key in hex, or by default the node's write identity).
+    /// For a collection, the newest item.
+    fn current_entry(&self, db: &Digest, req: &Map) -> Result<Option<SignedEntry>, String> {
+        let path = Path::parse(req.text("path").ok_or("path missing")?).ok_or("bad path")?;
+        let subspace = match req.text("subspace") {
+            Some("shared") => Subspace::Shared,
+            Some(h) => Subspace::Owner(PublicKey::from_hex(h).ok_or("bad subspace")?),
+            None => self.write_identity(db)?.0,
+        };
+        let store = self.store();
+        let resolved = store
+            .get(db, &subspace, &path, now_ms())
+            .map_err(|e| e.to_string())?;
+        let id = match resolved {
+            Some(Resolved::Value(id) | Resolved::Deleted(id)) => Some(id),
+            Some(Resolved::Items(ids)) => ids.last().copied(),
+            None => None,
+        };
+        Ok(id.and_then(|id| store.entry(db, &id).ok().flatten()))
+    }
+
+    /// The bytes a reader needs to check `entry` without trusting this node: the
+    /// entry, its value, the certificates of its chain, the genesis, and the ledger
+    /// root with the proof of inclusion, both taken under one lock of the store.
+    fn read_proof(
+        &self,
+        db: &Digest,
+        entry: &SignedEntry,
+        value: Option<Vec<u8>>,
+    ) -> Result<ReadProof, String> {
+        let store = self.store();
+        let genesis = store
+            .genesis(db)
+            .map_err(|e| e.to_string())?
+            .ok_or("genesis")?;
+        let certificates = store
+            .chain_from(entry.header.cert)
+            .map_err(|e| e.to_string())?;
+        let (count, root) = store.root(db).map_err(|e| e.to_string())?;
+        let inclusion = store.prove(db, &entry.id()).map_err(|e| e.to_string())?;
+        Ok(ReadProof {
+            record_id: entry.id(),
+            entry: entry.encode(),
+            value,
+            certificates: certificates.iter().map(SignedCert::encode).collect(),
+            genesis: genesis.encode(),
+            root,
+            count: count as u64,
+            inclusion,
+        })
+    }
+
     async fn handle(self: &Arc<Self>, req: Map) -> Map {
         match self.handle_inner(req).await {
             Ok(m) => m,
@@ -2617,30 +2671,28 @@ impl Node {
             }
             "get" => {
                 let db = self.resolve_db(&req)?;
-                let path =
-                    Path::parse(req.text("path").ok_or("path missing")?).ok_or("bad path")?;
-                let subspace = match req.text("subspace") {
-                    Some("shared") => Subspace::Shared,
-                    Some(h) => Subspace::Owner(PublicKey::from_hex(h).ok_or("bad subspace")?),
-                    None => self.write_identity(&db)?.0,
-                };
-                let found = {
-                    let store = self.store();
-                    let r = store
-                        .get(&db, &subspace, &path, now_ms())
-                        .map_err(|e| e.to_string())?;
-                    let id = match r {
-                        Some(Resolved::Value(id) | Resolved::Deleted(id)) => Some(id),
-                        Some(Resolved::Items(ids)) => ids.last().copied(),
-                        None => None,
-                    };
-                    id.and_then(|id| store.entry(&db, &id).ok().flatten())
-                };
-                match found {
+                match self.current_entry(&db, &req)? {
                     Some(e) => {
                         let v = self.values_of(std::slice::from_ref(&e)).await;
                         let v = v.get(&e.header.value_hash).cloned();
                         out.insert("entry", Self::entry_map(&e, v));
+                    }
+                    None => {
+                        out.insert("entry", Value::Null);
+                    }
+                }
+            }
+            "prove" => {
+                let db = self.resolve_db(&req)?;
+                match self.current_entry(&db, &req)? {
+                    Some(entry) => {
+                        let value = self
+                            .values_of(std::slice::from_ref(&entry))
+                            .await
+                            .remove(&entry.header.value_hash);
+                        let read_proof = self.read_proof(&db, &entry, value)?;
+                        out.insert("entry", Self::entry_map(&entry, None))
+                            .insert("proof", Value::Bytes(read_proof.encode()));
                     }
                     None => {
                         out.insert("entry", Value::Null);

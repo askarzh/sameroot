@@ -329,6 +329,82 @@ impl Proof {
         self.terminal == Terminal::Record(kind, *id) && self.root_for(id) == Some(*root)
     }
 
+    /// The canonical CBOR value `{ "v": 1, "levels": [128 bytes per level],
+    /// "record"?: [kind, id] }`: per level, the 4 sibling hashes bottom first; `record`
+    /// is absent when the slot at the end of the path is empty. This is a local
+    /// encoding (the node's `prove` request), not part of the sync protocol.
+    pub fn to_value(&self) -> Value {
+        let levels = self
+            .levels
+            .iter()
+            .map(|siblings| Value::Bytes(siblings.iter().flat_map(|d| d.0).collect()))
+            .collect();
+        let mut m = Map::new();
+        m.insert("v", Value::Uint(1))
+            .insert("levels", Value::Array(levels));
+        if let Terminal::Record(kind, id) = self.terminal {
+            m.insert(
+                "record",
+                Value::Array(vec![Value::Uint(kind as u64), Value::Bytes(id.0.to_vec())]),
+            );
+        }
+        Value::Map(m)
+    }
+
+    /// Parses the value of [`Proof::to_value`]. Refuses a path without levels or
+    /// deeper than [`MAX_DEPTH`].
+    pub fn from_value(value: &Value) -> Result<Proof, FormatError> {
+        let invalid = |why: &str| FormatError::Invalid(format!("ledger proof: {why}"));
+        let fields = Fields::new("ledger proof", value, &["v", "levels", "record"])?;
+        fields.version(1)?;
+        let encoded_levels = fields.array("levels")?;
+        if encoded_levels.is_empty() || encoded_levels.len() > MAX_DEPTH {
+            return Err(invalid("number of levels"));
+        }
+        let levels = encoded_levels
+            .iter()
+            .map(|level| {
+                let Value::Bytes(bytes) = level else {
+                    return Err(invalid("level"));
+                };
+                let (siblings, rest) = bytes.as_chunks::<32>();
+                if siblings.len() != 4 || !rest.is_empty() {
+                    return Err(invalid("level size"));
+                }
+                Ok([
+                    Digest(siblings[0]),
+                    Digest(siblings[1]),
+                    Digest(siblings[2]),
+                    Digest(siblings[3]),
+                ])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let terminal = match fields.opt_value("record") {
+            None => Terminal::Empty,
+            Some(Value::Array(record)) => {
+                let [Value::Uint(kind), Value::Bytes(id)] = record.as_slice() else {
+                    return Err(invalid("record"));
+                };
+                Terminal::Record(
+                    Kind::from_code(*kind).ok_or_else(|| invalid("kind"))?,
+                    Digest(id.as_slice().try_into().map_err(|_| invalid("id"))?),
+                )
+            }
+            Some(_) => return Err(invalid("record")),
+        };
+        Ok(Proof { levels, terminal })
+    }
+
+    /// Canonical bytes of [`Proof::to_value`].
+    pub fn encode(&self) -> Vec<u8> {
+        cbor::encode(&self.to_value())
+    }
+
+    /// Strict decode of [`Proof::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<Proof, FormatError> {
+        Proof::from_value(&cbor::decode(bytes)?)
+    }
+
     /// Does this proof show that no record with `id` is in the ledger with `root`?
     pub fn proves_absence(&self, root: &Digest, id: &Digest) -> bool {
         // An id has 64 nibbles: a longer path can't be one (and would index past it).
@@ -658,6 +734,85 @@ mod tests {
         // A record's own proof is not an absence proof for another id on another path.
         let p = t.prove(&ids[0]);
         assert!(!p.proves_absence(&root, &ids[1]));
+    }
+
+    #[test]
+    fn proofs_round_trip_through_their_encoding() {
+        let ids: Vec<Digest> = (0..500).map(id).collect();
+        let trie = Trie::build(ids.iter().map(|i| (Kind::Entry, *i)));
+        let root = trie.root();
+        let inclusion = trie.prove(&ids[7]);
+        let decoded = Proof::decode(&inclusion.encode()).unwrap();
+        assert_eq!(decoded, inclusion);
+        assert!(decoded.proves_inclusion(&root, Kind::Entry, &ids[7]));
+        let absence = trie.prove(&id(9_999));
+        let decoded = Proof::decode(&absence.encode()).unwrap();
+        assert_eq!(decoded, absence);
+        assert!(decoded.proves_absence(&root, &id(9_999)));
+        let empty_trie_proof = Trie::new().prove(&id(1));
+        assert_eq!(
+            Proof::decode(&empty_trie_proof.encode()).unwrap(),
+            empty_trie_proof
+        );
+    }
+
+    #[test]
+    fn malformed_proof_encodings_are_refused() {
+        let proof = Trie::build((0..50).map(|n| (Kind::Entry, id(n)))).prove(&id(3));
+        let valid_levels = || match proof.to_value() {
+            Value::Map(m) => m.get("levels").cloned().unwrap(),
+            _ => unreachable!(),
+        };
+        let encoded = |fields: &[(&str, Value)]| {
+            let mut m = Map::new();
+            for (name, value) in fields {
+                m.insert(name, value.clone());
+            }
+            cbor::encode(&Value::Map(m))
+        };
+        let with_levels = |levels: Vec<Value>| {
+            encoded(&[("v", Value::Uint(1)), ("levels", Value::Array(levels))])
+        };
+        assert!(Proof::decode(&with_levels(Vec::new())).is_err());
+        assert!(Proof::decode(&with_levels(vec![Value::Bytes(vec![0; 127])])).is_err());
+        assert!(Proof::decode(&with_levels(vec![Value::Uint(1)])).is_err());
+        assert!(
+            Proof::decode(&with_levels(vec![
+                Value::Bytes(vec![0; 128]);
+                MAX_DEPTH + 1
+            ]))
+            .is_err()
+        );
+        assert!(Proof::decode(&with_levels(vec![Value::Bytes(vec![0; 128])])).is_ok());
+        let unknown_kind = encoded(&[
+            ("v", Value::Uint(1)),
+            ("levels", valid_levels()),
+            (
+                "record",
+                Value::Array(vec![Value::Uint(9), Value::Bytes(vec![0; 32])]),
+            ),
+        ]);
+        assert!(Proof::decode(&unknown_kind).is_err());
+        let short_id = encoded(&[
+            ("v", Value::Uint(1)),
+            ("levels", valid_levels()),
+            (
+                "record",
+                Value::Array(vec![Value::Uint(0), Value::Bytes(vec![0; 31])]),
+            ),
+        ]);
+        assert!(Proof::decode(&short_id).is_err());
+        let extra_field = encoded(&[
+            ("v", Value::Uint(1)),
+            ("levels", valid_levels()),
+            ("x", Value::Uint(0)),
+        ]);
+        assert!(Proof::decode(&extra_field).is_err());
+        let other_version = encoded(&[("v", Value::Uint(2)), ("levels", valid_levels())]);
+        assert!(Proof::decode(&other_version).is_err());
+        let mut trailing = proof.encode();
+        trailing.push(0);
+        assert!(Proof::decode(&trailing).is_err());
     }
 
     #[test]

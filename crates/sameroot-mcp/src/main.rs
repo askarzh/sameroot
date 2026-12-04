@@ -25,10 +25,15 @@
 //! - `SAMEROOT_SUBSPACE=shared`: use the shared subspace, for databases whose rules let
 //!   many writers write there (`public-shared`, `shared-writers`,
 //!   `namespace-per-writer`). Each agent writes under `agents/<its key>/`, signed by a
-//!   key of its own that has no certificate; `memory_get`, `memory_provenance` and
-//!   `memory_list` take a `writer` to read another agent's keys. Names there are hidden
-//!   with the writer's key mixed in, so equal names of two agents give unrelated
-//!   tokens.
+//!   key of its own that has no certificate; `memory_get`, `memory_provenance`,
+//!   `memory_verify` and `memory_list` take a `writer` to read another agent's keys.
+//!   Names there are hidden with the writer's key mixed in, so equal names of two
+//!   agents give unrelated tokens.
+//!
+//! `memory_verify` checks a value here, not in the node: it decodes the node's `prove`
+//! answer and checks the genesis, the certificate chain, the rules, the signature, the
+//! value and a proof of inclusion against a root that the agent may give
+//! (`sameroot_core::read_proof`).
 //!
 //! Values are sealed for the subspace that the write goes to (`shared`, or the node's
 //! `writesAs`), and opened with the subspace of their entry.
@@ -38,6 +43,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use sameroot_core::cbor::{Map, Value};
+use sameroot_core::{AskedKey, Digest, Path, PublicKey, ReadProof, Subspace, verify_read};
 use sameroot_rpc::{Fields, request};
 use sameroot_seal::{MemoryKey, SealedSubspace, is_hidden_path, is_sealed, sealed_key_id};
 use serde_json::{Value as Json, json};
@@ -46,8 +52,9 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const INSTRUCTIONS: &str = "Shared memory across this user's agents and machines, backed by a Sameroot \
 node. Keys are paths like `notes/topic` or `tasks/42`; values are JSON. memory_set writes (it reaches \
 the user's other machines within about a second), memory_get reads one key, memory_list lists a \
-prefix, memory_delete deletes, memory_provenance tells who wrote a key and when. Values and key names \
-are encrypted with the user's memory key (memory_status shows it); the depth of a key, who wrote it \
+prefix, memory_delete deletes, memory_provenance tells who wrote a key and when, memory_verify checks \
+the signatures and the proof of inclusion of a key's value here, against a root that may come from \
+another machine. Values and key names are encrypted with the user's memory key (memory_status shows it); the depth of a key, who wrote it \
 and when stay visible to the nodes. Still don't store credentials.";
 
 /// The marker of the envelope that carries the real name inside a sealed value.
@@ -77,6 +84,8 @@ struct Ctx {
 /// The selected database, as the node's `status` told it.
 #[derive(Clone, Copy)]
 struct SelectedDatabase {
+    /// The id of the database, as the node listed it when it was selected.
+    id: [u8; 32],
     /// The origin of the database's succession chain: values are sealed for it.
     origin: [u8; 32],
     /// The subspace this node writes in (`writesAs`), as the node told it last.
@@ -94,6 +103,14 @@ struct Namespace {
 struct Prepared {
     bytes: Vec<u8>,
     sealed_for: Option<SealedSubspace>,
+}
+
+/// The node's answer for the first stored path of a name that has an entry.
+struct Found {
+    /// The stored path that was asked.
+    path: String,
+    /// The node's answer (with `entry`).
+    answer: Map,
 }
 
 /// A value as read back: the name it was stored under, the value, and how it was
@@ -211,7 +228,11 @@ impl Ctx {
                 );
             }
         };
+        let own_id = m
+            .text("id")
+            .ok_or("the node listed a database without an id")?;
         let selected = SelectedDatabase {
+            id: bytes_from_hex(own_id).ok_or("bad database id from the node")?,
             origin: bytes_from_hex(id).ok_or("bad database id from the node")?,
             writes_as: m.text("writesAs").and_then(|text| text.parse().ok()),
         };
@@ -415,9 +436,7 @@ impl Ctx {
         }
     }
 
-    /// The node's entry for `name`: under its hidden path first, then under the plain
-    /// name (written before names were hidden). Deleted entries count only if
-    /// `deleted_ok`.
+    /// The node's entry for `name` (see [`Ctx::find_answer`]).
     fn find(
         &self,
         name: &str,
@@ -425,6 +444,27 @@ impl Ctx {
         writer: Option<&str>,
         rpc: Rpc,
     ) -> Result<Option<Map>, String> {
+        Ok(self
+            .find_answer("get", name, deleted_ok, writer, rpc)?
+            .and_then(|found| match found.answer.get("entry") {
+                Some(Value::Map(entry)) => Some(entry.clone()),
+                _ => None,
+            }))
+    }
+
+    /// The node's answer to `op` (`get` or `prove`) for `name`: under its hidden path
+    /// first, then under the plain name (written before names were hidden). The first
+    /// path that has an entry decides, deleted or not, so a name deleted under its
+    /// hidden path does not come back from an older plain one. Deleted entries count
+    /// only if `deleted_ok`.
+    fn find_answer(
+        &self,
+        op: &str,
+        name: &str,
+        deleted_ok: bool,
+        writer: Option<&str>,
+        rpc: Rpc,
+    ) -> Result<Option<Found>, String> {
         let namespace = self.namespace(writer, rpc)?;
         let mut paths = vec![self.stored_path(&namespace, name)];
         let plain = format!("{}{name}", namespace.prefix);
@@ -432,16 +472,143 @@ impl Ctx {
             paths.push(plain);
         }
         for path in paths {
-            let mut m = self.in_subspace(request("get"), false);
-            m.insert("path", Value::Text(path));
-            // The first path that has an entry decides, deleted or not: a name deleted
-            // under its hidden path must not come back from an older plain one.
-            if let Some(Value::Map(e)) = rpc(m)?.get("entry") {
-                let deleted = e.flag("deleted").unwrap_or(false);
-                return Ok((deleted_ok || !deleted).then(|| e.clone()));
+            let mut m = self.in_subspace(request(op), false);
+            m.insert("path", Value::Text(path.clone()));
+            let answer = rpc(m)?;
+            if let Some(Value::Map(entry)) = answer.get("entry") {
+                let deleted = entry.flag("deleted").unwrap_or(false);
+                return Ok((deleted_ok || !deleted).then_some(Found { path, answer }));
             }
         }
         Ok(None)
+    }
+
+    /// The subspace that a read of this memory asks for: the shared subspace in shared
+    /// mode, otherwise the subspace that the node writes in, when it is known.
+    fn read_subspace(&self, rpc: Rpc) -> Result<Option<Subspace>, String> {
+        if self.shared {
+            return Ok(Some(Subspace::Shared));
+        }
+        Ok(self
+            .selected_database(rpc)?
+            .writes_as
+            .map(|written_in| match written_in {
+                SealedSubspace::Shared => Subspace::Shared,
+                SealedSubspace::Owner(key) => Subspace::Owner(PublicKey(key)),
+            }))
+    }
+
+    /// The database that `memory_verify` checks an entry against: `SAMEROOT_DB` when
+    /// it is a full id, which the node cannot change; otherwise the id that the node
+    /// listed when this memory selected its database.
+    fn asked_database(&self, rpc: Rpc) -> Result<Digest, String> {
+        if let Some(full_id) = Digest::from_hex(&self.db_prefix) {
+            return Ok(full_id);
+        }
+        Ok(Digest(self.selected_database(rpc)?.id))
+    }
+
+    /// `memory_verify`: checks, in this process, the node's proof for `name` against
+    /// `chosen_root` (default: the root that the node gives).
+    fn verify(
+        &self,
+        name: &str,
+        writer: Option<&str>,
+        chosen_root: Option<Digest>,
+        rpc: Rpc,
+    ) -> Result<Json, String> {
+        let found = match self.find_answer("prove", name, false, writer, rpc) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(json!({ "found": false, "key": name })),
+            Err(e) if e.starts_with("unknown op") => {
+                return Err("the node has no `prove` request: update samerootd".into());
+            }
+            Err(e) => return Err(e),
+        };
+        let proof_bytes = found
+            .answer
+            .bytes("proof")
+            .ok_or("the node sent an entry without a proof")?;
+        let read_proof = ReadProof::decode(proof_bytes)
+            .map_err(|e| format!("the node's proof does not decode: {e}"))?;
+        let (root, root_source) = match chosen_root {
+            Some(root) => (root, "argument"),
+            None => (read_proof.root, "node"),
+        };
+        let asked = AskedKey {
+            database: Some(self.asked_database(rpc)?),
+            subspace: self.read_subspace(rpc)?,
+            path: Path::parse(&found.path).ok_or("bad stored path")?,
+        };
+        let verdict = verify_read(&read_proof, &root, &asked)
+            .map_err(|e| format!("the node's entry does not decode: {e}"))?;
+        let header = &verdict.entry.header;
+        let subspace_text = match header.subspace {
+            Subspace::Owner(key) => key.to_hex(),
+            Subspace::Shared => "shared".to_owned(),
+        };
+        let checks = &verdict.checks;
+        let mut j = json!({
+            "found": true,
+            "key": name,
+            "verified": verdict.verified(),
+            "checks": {
+                "genesis": checks.genesis,
+                "certificates": checks.certificates,
+                "rules": checks.rules,
+                "entrySignature": checks.entry_signature,
+                "recordId": checks.record_id,
+                "value": checks.value,
+                "key": checks.key,
+                "inclusion": checks.inclusion,
+            },
+            "root": root.to_hex(),
+            "rootSource": root_source,
+            "nodeRoot": read_proof.root.to_hex(),
+            "nodeRecords": read_proof.count,
+            "recordId": verdict.record_id.to_hex(),
+            "signer": header.signer.to_hex(),
+            "ts": header.ts,
+            "subspace": subspace_text,
+            "deleted": header.op == sameroot_core::Op::Delete,
+            "database": verdict.database.map(|d| d.to_hex()),
+            "owner": verdict.owner.map(|k| k.to_hex()),
+            "chainRoot": verdict.chain_root.map(|k| k.to_hex()),
+            "delegatedByOwner": verdict.delegated_by_owner(),
+            "certificates": verdict
+                .certificates
+                .iter()
+                .map(|c| c.cert.name.clone().unwrap_or_else(|| c.cert.subject.to_hex()))
+                .collect::<Vec<_>>(),
+            "proofBytes": proof_bytes.len(),
+        });
+        if root != read_proof.root {
+            j["nodeRootDiffers"] = json!(true);
+            j["note"] = json!(
+                "the node's root differs from the given root: the inclusion is checked against the given root"
+            );
+        }
+        if !verdict.failures.is_empty() {
+            j["failures"] = json!(verdict.failures);
+        }
+        if let Some(writer) = found
+            .path
+            .strip_prefix("agents/")
+            .and_then(|p| p.split_once('/'))
+            .map(|(writer, _)| writer)
+            .filter(|_| self.shared)
+        {
+            j["writer"] = json!(writer);
+            j["signedByWriter"] = json!(header.signer.to_hex().eq_ignore_ascii_case(writer));
+        }
+        if verdict.verified()
+            && let Some(value) = &verdict.value
+        {
+            let opened = self.open(&found.path, &subspace_text, value, rpc);
+            j["value"] = opened.value;
+            j["encrypted"] = json!(opened.sealed);
+        }
+        Ok(j)
     }
 
     /// The JSON for an entry. `name` is the name asked for, when known. In the shared
@@ -491,7 +658,7 @@ fn tools() -> Json {
     let writer = json!({ "type": "string", "description": "In the shared subspace (SAMEROOT_SUBSPACE=shared): the key, in hex, of the agent whose keys to read; default: this agent" });
     json!([
         { "name": "memory_status",
-          "description": "The node and database behind this memory: device, whether the node is offline, database, record count, root, connected peers, values still missing, a write error, encryption.",
+          "description": "The node and database behind this memory: device, whether the node is offline, database, record count, root (the full ledger root, 64 hex digits: give it to memory_verify on another machine), connected peers, values still missing, a write error, encryption.",
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "memory_set",
           "description": "Store a JSON value under a key (encrypted, name hidden; replaces the current value; history is kept in the ledger).",
@@ -514,6 +681,11 @@ fn tools() -> Json {
         { "name": "memory_provenance",
           "description": "Who wrote the current value of a key, when, and its record id.",
           "inputSchema": { "type": "object", "properties": { "key": key, "writer": writer }, "required": ["key"] } },
+        { "name": "memory_verify",
+          "description": "Check a key's current value here, without trusting the node: the genesis gives the owner key, the certificates link the signer to it, the database's rules admit the entry, the signature and the record id match, the value matches, and a proof of inclusion leads to the root. Give `root` (64 hex digits, e.g. memory_status `root` from another machine) to check against that root; default: the node's root. `value` is shown only when every check passes. It proves that the record is in that root, not that it is the newest value.",
+          "inputSchema": { "type": "object", "properties": { "key": key, "writer": writer,
+            "root": { "type": "string", "description": "The ledger root to check against, 64 hex digits; default: the root of the local node" } },
+                           "required": ["key"] } },
     ])
 }
 
@@ -645,6 +817,22 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                 }
                 None => Ok(json!({ "found": false, "key": key })),
             }
+        }
+        "memory_verify" => {
+            let key = arg(args, "key")?;
+            let writer = args.get("writer").and_then(Json::as_str);
+            let chosen_root = match args
+                .get("root")
+                .and_then(Json::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                Some(text) => Some(
+                    Digest::from_hex(&text.to_ascii_lowercase())
+                        .ok_or("`root` must be 64 hex digits")?,
+                ),
+                None => None,
+            };
+            ctx.verify(key, writer, chosen_root, rpc)
         }
         "memory_list" => {
             let prefix = args
@@ -859,6 +1047,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sameroot_core::ledger::{Kind, Trie};
+    use sameroot_core::logic::presets;
+    use sameroot_core::{Area, Cert, Genesis, Header, Op, SecretKey, SignedGenesis, value_hash};
     use sameroot_seal::HIDDEN_ROOT;
     use std::collections::BTreeMap;
 
@@ -882,6 +1073,10 @@ mod tests {
         answers_write_subspace: bool,
         puts: RefCell<u32>,
         status_calls: RefCell<u32>,
+        changes_proof_values: RefCell<bool>,
+        /// The database id that `status` lists: `DB_HEX`, or the database of the
+        /// proofs in the tests of `memory_verify`.
+        listed_database: RefCell<String>,
     }
 
     impl Fake {
@@ -896,6 +1091,67 @@ mod tests {
                 answers_write_subspace: true,
                 puts: RefCell::new(0),
                 status_calls: RefCell::new(0),
+                changes_proof_values: RefCell::new(false),
+                listed_database: RefCell::new(DB_HEX.into()),
+            }
+        }
+
+        /// A real proof for the stored bytes at `path`: an entry in the owner's
+        /// subspace (`proof_owner`), signed by a device that the owner delegated, in a
+        /// ledger of eleven records.
+        fn read_proof(&self, path: &str, value: &[u8]) -> ReadProof {
+            let (owner, device) = (proof_owner(), SecretKey::from_seed([0x12; 32]));
+            let genesis = proof_genesis();
+            let db = genesis.id();
+            let certificate = Cert {
+                issuer: owner.public(),
+                subject: device.public(),
+                parent: None,
+                db,
+                area: Area {
+                    subspace: Subspace::Owner(owner.public()),
+                    path_prefix: Path::default(),
+                    ops: vec![Op::Put, Op::Delete],
+                },
+                not_before: 0,
+                not_after: u64::MAX,
+                name: Some("laptop".into()),
+                endpoint: None,
+            }
+            .sign(&owner);
+            let entry = Header {
+                db,
+                subspace: Subspace::Owner(owner.public()),
+                path: Path::parse(path).unwrap(),
+                op: Op::Put,
+                ts: 1_000,
+                exp: None,
+                value_size: value.len() as u64,
+                value_hash: value_hash(value),
+                target: None,
+                signer: device.public(),
+                cert: Some(certificate.id()),
+                work: 0,
+            }
+            .sign(&device);
+            let trie = Trie::build(
+                (0..10u64)
+                    .map(|n| (Kind::Entry, Digest::derive("other", &n.to_be_bytes())))
+                    .chain([(Kind::Entry, entry.id())]),
+            );
+            let mut sent_value = value.to_vec();
+            if *self.changes_proof_values.borrow() {
+                sent_value[0] ^= 1;
+            }
+            ReadProof {
+                record_id: entry.id(),
+                entry: entry.encode(),
+                value: Some(sent_value),
+                certificates: vec![certificate.encode()],
+                genesis: genesis.encode(),
+                root: trie.root(),
+                count: trie.count() as u64,
+                inclusion: trie.prove(&entry.id()),
             }
         }
 
@@ -941,6 +1197,18 @@ mod tests {
                     let s = self.store.borrow();
                     out.insert("entry", s.get(p).map_or(Value::Null, |v| entry(p, Some(v))));
                 }
+                "prove" => {
+                    let p = req.text("path").unwrap();
+                    match self.store.borrow().get(p) {
+                        Some(v) => {
+                            out.insert("entry", entry(p, None))
+                                .insert("proof", Value::Bytes(self.read_proof(p, v).encode()));
+                        }
+                        None => {
+                            out.insert("entry", Value::Null);
+                        }
+                    }
+                }
                 "list" => {
                     // Component-wise prefix, like the node.
                     let prefix = req.text("prefix").unwrap_or("");
@@ -967,13 +1235,13 @@ mod tests {
                 "status" => {
                     *self.status_calls.borrow_mut() += 1;
                     let mut db = Map::new();
-                    db.insert("id", Value::Text(DB_HEX.into()))
+                    db.insert("id", Value::Text(self.listed_database.borrow().clone()))
                         .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                     out.insert("device", Value::Text("dd".into()))
                         .insert("databases", Value::Array(vec![Value::Map(db)]));
                 }
                 "write.subspace" if self.answers_write_subspace => {
-                    out.insert("db", Value::Text(DB_HEX.into()))
+                    out.insert("db", Value::Text(self.listed_database.borrow().clone()))
                         .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                 }
                 "agent.key" => {
@@ -1403,6 +1671,145 @@ mod tests {
         assert!(bare["items"][0].get("value").is_none(), "{bare}");
     }
 
+    fn proof_owner() -> SecretKey {
+        SecretKey::from_seed([0x11; 32])
+    }
+
+    /// The genesis of the database of the fake node's proofs.
+    fn proof_genesis() -> SignedGenesis {
+        let owner = proof_owner();
+        let mut genesis = Genesis::new("memory", owner.public(), presets::own_subspace(), 1);
+        genesis.nonce = [0; 16];
+        genesis.sign(&owner)
+    }
+
+    /// A fake node that writes in the subspace of `proof_owner`, as a delegated node
+    /// does, with `demo/greeting` stored.
+    fn node_with_a_greeting() -> (Fake, Ctx) {
+        let f = Fake::new();
+        *f.writes_as.borrow_mut() = proof_owner().public().to_hex();
+        *f.listed_database.borrow_mut() = proof_genesis().id().to_hex();
+        let mut c = ctx(Some(MemoryKey::from_bytes(&[5; 32]).unwrap()), true, false);
+        c.db_prefix = proof_genesis().id().to_hex();
+        call(
+            &c,
+            &|m| f.call(m),
+            "memory_set",
+            json!({ "key": "demo/greeting", "value": "hello" }),
+        );
+        (f, c)
+    }
+
+    #[test]
+    fn memory_verify_checks_the_proof_in_this_process() {
+        let (f, c) = node_with_a_greeting();
+        let rpc = |m| f.call(m);
+        let checked = call(&c, &rpc, "memory_verify", json!({ "key": "demo/greeting" }));
+        assert_eq!(checked["verified"], json!(true), "{checked}");
+        assert!(
+            checked["checks"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|passed| *passed == json!(true))
+        );
+        assert_eq!(checked["checks"].as_object().unwrap().len(), 8);
+        assert_eq!(checked["value"], json!("hello"));
+        assert_eq!(checked["encrypted"], json!(true));
+        assert_eq!(checked["rootSource"], json!("node"));
+        assert_eq!(checked["root"], checked["nodeRoot"]);
+        assert_eq!(checked["root"].as_str().unwrap().len(), 64);
+        assert_eq!(checked["owner"], json!(proof_owner().public().to_hex()));
+        assert_eq!(checked["delegatedByOwner"], json!(true));
+        assert_eq!(checked["certificates"], json!(["laptop"]));
+        assert_eq!(checked["nodeRecords"], json!(11));
+        assert!(checked["proofBytes"].as_u64().unwrap() > 0);
+        assert!(checked.get("nodeRootDiffers").is_none());
+
+        let root = checked["root"].as_str().unwrap().to_ascii_uppercase();
+        let same_root = call(
+            &c,
+            &rpc,
+            "memory_verify",
+            json!({ "key": "demo/greeting", "root": root }),
+        );
+        assert_eq!(same_root["verified"], json!(true));
+        assert_eq!(same_root["rootSource"], json!("argument"));
+        assert!(same_root.get("nodeRootDiffers").is_none());
+    }
+
+    #[test]
+    fn memory_verify_against_another_root_fails_and_shows_no_value() {
+        let (f, c) = node_with_a_greeting();
+        let rpc = |m| f.call(m);
+        let node_root = call(&c, &rpc, "memory_verify", json!({ "key": "demo/greeting" }))["root"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let other_root = format!(
+            "{}{}",
+            if node_root.starts_with('0') { "1" } else { "0" },
+            &node_root[1..]
+        );
+        let checked = call(
+            &c,
+            &rpc,
+            "memory_verify",
+            json!({ "key": "demo/greeting", "root": other_root }),
+        );
+        assert_eq!(checked["verified"], json!(false));
+        assert_eq!(checked["checks"]["inclusion"], json!(false));
+        assert_eq!(checked["checks"]["entrySignature"], json!(true));
+        assert_eq!(checked["root"], json!(other_root));
+        assert_eq!(checked["nodeRoot"], json!(node_root));
+        assert_eq!(checked["nodeRootDiffers"], json!(true));
+        assert!(checked["note"].as_str().unwrap().contains("differs"));
+        assert!(checked.get("value").is_none());
+    }
+
+    #[test]
+    fn memory_verify_refuses_a_changed_value_and_an_entry_of_another_subspace() {
+        let (f, c) = node_with_a_greeting();
+        let rpc = |m| f.call(m);
+        *f.changes_proof_values.borrow_mut() = true;
+        let changed = call(&c, &rpc, "memory_verify", json!({ "key": "demo/greeting" }));
+        assert_eq!(changed["verified"], json!(false));
+        assert_eq!(changed["checks"]["value"], json!(false));
+        assert!(changed.get("value").is_none());
+        assert!(!changed["failures"].as_array().unwrap().is_empty());
+        *f.changes_proof_values.borrow_mut() = false;
+
+        let mut elsewhere = ctx(Some(MemoryKey::from_bytes(&[5; 32]).unwrap()), true, false);
+        elsewhere.db_prefix = proof_genesis().id().to_hex();
+        *f.writes_as.borrow_mut() = OWNER_HEX.into();
+        let checked = call(
+            &elsewhere,
+            &rpc,
+            "memory_verify",
+            json!({ "key": "demo/greeting" }),
+        );
+        assert_eq!(checked["checks"]["key"], json!(false));
+        assert_eq!(checked["verified"], json!(false));
+    }
+
+    #[test]
+    fn memory_verify_of_a_missing_key_and_a_bad_root() {
+        let (f, c) = node_with_a_greeting();
+        let rpc = |m| f.call(m);
+        let missing = call(&c, &rpc, "memory_verify", json!({ "key": "demo/none" }));
+        assert_eq!(missing["found"], json!(false));
+        let msg = json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                          "params": { "name": "memory_verify", "arguments": { "key": "demo/greeting", "root": "abc" } } });
+        let refused = handle(&msg, &c, &rpc).unwrap();
+        assert_eq!(refused["result"]["isError"], json!(true));
+        assert!(
+            refused["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("64 hex digits")
+        );
+    }
+
     #[test]
     fn handshake_and_tool_list() {
         let f = Fake::new();
@@ -1429,7 +1836,7 @@ mod tests {
             &rpc,
         )
         .unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
         let unknown = handle(
             &json!({ "jsonrpc": "2.0", "id": 3, "method": "nope" }),
             &c,
