@@ -17,6 +17,7 @@ pub mod hash;
 pub mod identity;
 pub mod ledger;
 pub mod logic;
+pub mod read_proof;
 pub mod refs;
 pub mod resolve;
 pub mod succession;
@@ -31,6 +32,7 @@ pub use genesis::{
 };
 pub use hash::{Digest, work_bits};
 pub use identity::{PublicKey, SecretKey, Signature, VerifyError};
+pub use read_proof::{AskedKey, ReadChecks, ReadProof, ReadVerdict, verify_read};
 pub use verify::{
     Accepted, Reject, VoidAccepted, verify_entry, verify_forward, verify_value, verify_void,
 };

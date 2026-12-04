@@ -15,12 +15,13 @@ depth of a key. Don't store credentials.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `memory_status` | — | Device, `offline` (the node has no peer connections), databases (records, root, peers, `valuesMissing`, and `writeError` when the node cannot write), selected database, encryption key id |
+| `memory_status` | — | Device, `offline` (the node has no peer connections), databases (records, `root`: the full ledger root in 64 hex digits, peers, `valuesMissing`, and `writeError` when the node cannot write), selected database, encryption key id |
 | `memory_set` | `key`, `value` (any JSON) | The record id and time, `encrypted` |
 | `memory_get` | `key` | `found`, `value`, `encrypted`, `signer`, `ts`, `id` |
 | `memory_list` | `prefix`, `limit` (default 100, at most 1000), `after` (the previous `next`), `keys_only` | `count` (all keys), `items` (one page, in key order), `next` |
 | `memory_delete` | `key` | A signed tombstone (the ledger keeps the record) |
 | `memory_provenance` | `key` | Who wrote the current value, when, and its id |
+| `memory_verify` | `key`, `root` (optional, 64 hex digits) | `verified`, one result for each check in `checks`, `root`, `rootSource`, the signer, owner and certificates, and `value` only when every check passes (see [A verified read](#a-verified-read)) |
 
 Keys are paths (`notes/topic`, `tasks/42`). Values are JSON, sealed before storage.
 
@@ -41,6 +42,67 @@ Keys are paths (`notes/topic`, `tasks/42`). Values are JSON, sealed before stora
 After a succession (`sameroot owner succeed`), `SAMEROOT_DB` may keep naming the old
 database: the node sends its requests to the successor it follows.
 
+## A verified read
+
+`memory_verify` checks the current value of a key in the process of `sameroot-mcp`, not
+in the node. The node only supplies bytes, and the check does not trust them. The
+root to check against can come from another machine.
+
+1. The memory finds the key as `memory_get` does: the hidden name, then the plain
+   name, and in the shared subspace the agent of `writer`.
+2. It sends the node's `prove` request for that key. The node answers with the
+   canonical bytes of the entry, the value, the certificates of the entry's chain, the
+   genesis, its ledger root and record count, and the proof of inclusion of the entry.
+3. The memory decodes and checks these bytes with the functions of `sameroot-core`
+   that the node uses to admit records.
+4. It checks the proof of inclusion against `root`. Without `root`, it uses the root of
+   the node.
+
+These are the checks in `checks`:
+
+| Check | What it shows |
+|---|---|
+| `genesis` | The genesis is signed by its owner key and hashes to the database id that the entry names. This gives the owner key (`owner`). |
+| `certificates` | Each certificate is signed by its issuer. Each link certifies the issuer of the next link, up to the chain root (`chainRoot`). Each certificate covers the entry: the database, the subspace, the path prefix, the operation (the write right), and a validity window that holds the entry time (`ts`). |
+| `rules` | The database admits the entry: the signature, the chain, the limits, and the access and validity programs of the genesis. The owner signed these rules. |
+| `entrySignature` | The signer's signature over the entry id verifies. |
+| `recordId` | The record id that the node gives is the hash of the entry. |
+| `value` | The value has the size and the BLAKE3 hash that the signed entry states. |
+| `key` | The entry is at the stored path of the key, and in the subspace of this memory (`shared`, or the subspace that the node writes in). |
+| `inclusion` | The proof of inclusion leads from the entry id to `root`. |
+
+`verified` is `true` only when every check passes. Other fields:
+
+- `rootSource` is `node` or `argument`. With `root`, `nodeRoot` gives the node's root.
+  When the two roots differ, `nodeRootDiffers` is `true`, and the inclusion is checked
+  against the given root.
+- `delegatedByOwner` is `true` when the chain root is the owner: the owner signed the
+  entry or delegated its signer. In the owner's subspace this is the normal case. A
+  key of its own in the shared subspace has no certificate, so there it is `false`,
+  and `rules` tells if the database lets that key write.
+- `certificates` gives the names of the certificates, leaf first (for example
+  `agent agent-b` and the device name).
+- `failures` gives one sentence for each failed check. `proofBytes` is the size of the
+  node's answer.
+
+Certificates are not ledger records, so they have no proofs of inclusion. The entry id
+covers the id of the leaf certificate, and each certificate covers the id of its parent.
+So the proof of inclusion of the entry also fixes its chain.
+
+A verified read does not show these (design 0003 §4.4):
+
+- That the entry is the current value of the key. A proof of inclusion shows that the
+  record is in the ledger with that root, not that it is the newest record of its key.
+  A newer write elsewhere is not in an older root.
+- That no void of a certificate of the chain, and no negation of the entry, is in the
+  ledger. The proof does not show the absence of other records.
+- That the root is correct. The root is only as good as its source. Take it from a
+  machine that you trust, for example with `memory_status` or `sameroot status` there.
+
+The CLI does the same checks: `sameroot prove <stored path> [--shared|--subspace <hex>]
+[--root <hex>]`. The CLI does not hide names, so give it the stored path that
+`sameroot list` shows (`~/<t1>/<t2>`).
+
 ## The shared subspace
 
 By default the memory writes in the owner's subspace: every agent of the owner writes
@@ -57,8 +119,8 @@ used with `SAMEROOT_SUBSPACE=shared`:
   file of an older version under `agents/<db>/` moves there. The key has no
   certificate, because a certificate covers only the owner's subspace, and it does not
   rotate. `memory_status` shows it under `writes`.
-- `memory_get` and `memory_provenance` take `writer` (a key in hex) to read another
-  agent's key; `memory_list` takes `writer`, or `writer: "all"` for every agent's keys,
+- `memory_get`, `memory_provenance` and `memory_verify` take `writer` (a key in hex)
+  to read another agent's key; `memory_list` takes `writer`, or `writer: "all"` for every agent's keys,
   each with its `writer`.
 - Names stay hidden and values sealed, inside the agent's prefix. The tokens of a
   name in the shared subspace depend on the writer's key too (see Encryption), so two

@@ -147,7 +147,7 @@ revoked without the others.
 
 ## Demonstrations
 
-Two demonstrations on three machines, A, B and C, with the release binaries. Each
+Three demonstrations on three machines, A, B and C, with the release binaries. Each
 machine needs internet access. When two nodes cannot connect directly, they connect
 through n0's public relays.
 
@@ -272,6 +272,47 @@ correct, because the newest write wins.
    rule of the database is `lww` (the `rules:` line of `status`): the newest write
    wins.
 
+### 3. An agent checks the proof
+
+This demonstration uses the mesh of demonstration 1 and its key `demo/greeting`. It
+needs `memory_verify` and `sameroot prove`, which come after v0.2.2. The agent on C
+checks the value in its own process, against the root of B. The node of C only
+supplies bytes.
+
+1. On B, show the state:
+
+   ```bash
+   sameroot status                 # the "root:" line gives the full ledger root
+   ```
+
+   The `root:` line has 64 hex digits. The `state` on the `database` line is its
+   first 16 digits. `memory_status` in Claude Code on B gives the same root as `root`.
+2. On C, run `sameroot status`. Make sure that the `root:` line is the same as on B.
+3. In Claude Code on C, ask: "Use memory_verify for `demo/greeting` with root
+   `<the root of B>`." The answer has `verified: true`, `rootSource: "argument"`, and
+   `true` for each check in `checks`:
+   - `genesis`: the genesis hashes to the database id and gives the owner key;
+   - `certificates` and `rules`: the owner delegated B, B delegated agent-b, and the
+     rules of the database admit the entry;
+   - `entrySignature` and `recordId`: agent-b signed the entry, and its id is its hash;
+   - `value` and `key`: the value and the key are the ones that the entry states;
+   - `inclusion`: the proof leads from the entry to the root of B.
+
+   `certificates` names agent-b's certificate and B's certificate,
+   `delegatedByOwner` is `true`, and `value` is `hello from B`.
+4. Ask again with one hex digit of the root changed. Now `verified` is `false`,
+   `checks.inclusion` is `false`, `nodeRootDiffers` is `true`, and there is no `value`.
+5. On C, the CLI does the same checks. `sameroot list` shows the stored path of the key
+   (`~/<t1>/<t2>`, because names are hidden):
+
+   ```bash
+   sameroot prove '~/<t1>/<t2>' --root <the root of B>   # "verified  yes"
+   ```
+
+A proof of inclusion shows that the record is in the ledger with that root. It does not
+show that the record is the newest value of its key. See
+[docs/mcp.md](docs/mcp.md#a-verified-read) for what each check shows and does not show.
+
 ### Joining with the database id only
 
 With public discovery (v0.2.1 or later), a machine joins with the database id
@@ -302,6 +343,9 @@ else.
 - **The ledger** ([design 0003](docs/design/0003-ledger.md)): a 16-ary sparse Merkle
   trie keyed by record id. Proofs of inclusion and of absence are about 700 bytes
   for a million records.
+- **A verified read:** `memory_verify` and `sameroot prove` check a value in the
+  reader's process: the genesis, the certificate chain, the rules, the signature, and
+  a proof of inclusion against a root from another machine.
 - **The rules:** `access` and `validity` programs in Sameroot Logic 1 (strict,
   bounded, an error denies), and a resolution rule (`lww`, `earliest`,
   `collection`). Deletion and negation are records. The creator chooses them with
