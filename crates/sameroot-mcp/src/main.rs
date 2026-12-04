@@ -84,6 +84,8 @@ struct Ctx {
 /// The selected database, as the node's `status` told it.
 #[derive(Clone, Copy)]
 struct SelectedDatabase {
+    /// The id of the database, as the node listed it when it was selected.
+    id: [u8; 32],
     /// The origin of the database's succession chain: values are sealed for it.
     origin: [u8; 32],
     /// The subspace this node writes in (`writesAs`), as the node told it last.
@@ -226,7 +228,11 @@ impl Ctx {
                 );
             }
         };
+        let own_id = m
+            .text("id")
+            .ok_or("the node listed a database without an id")?;
         let selected = SelectedDatabase {
+            id: bytes_from_hex(own_id).ok_or("bad database id from the node")?,
             origin: bytes_from_hex(id).ok_or("bad database id from the node")?,
             writes_as: m.text("writesAs").and_then(|text| text.parse().ok()),
         };
@@ -492,6 +498,16 @@ impl Ctx {
             }))
     }
 
+    /// The database that `memory_verify` checks an entry against: `SAMEROOT_DB` when
+    /// it is a full id, which the node cannot change; otherwise the id that the node
+    /// listed when this memory selected its database.
+    fn asked_database(&self, rpc: Rpc) -> Result<Digest, String> {
+        if let Some(full_id) = Digest::from_hex(&self.db_prefix) {
+            return Ok(full_id);
+        }
+        Ok(Digest(self.selected_database(rpc)?.id))
+    }
+
     /// `memory_verify`: checks, in this process, the node's proof for `name` against
     /// `chosen_root` (default: the root that the node gives).
     fn verify(
@@ -520,6 +536,7 @@ impl Ctx {
             None => (read_proof.root, "node"),
         };
         let asked = AskedKey {
+            database: Some(self.asked_database(rpc)?),
             subspace: self.read_subspace(rpc)?,
             path: Path::parse(&found.path).ok_or("bad stored path")?,
         };
@@ -1032,7 +1049,7 @@ mod tests {
     use super::*;
     use sameroot_core::ledger::{Kind, Trie};
     use sameroot_core::logic::presets;
-    use sameroot_core::{Area, Cert, Genesis, Header, Op, SecretKey, value_hash};
+    use sameroot_core::{Area, Cert, Genesis, Header, Op, SecretKey, SignedGenesis, value_hash};
     use sameroot_seal::HIDDEN_ROOT;
     use std::collections::BTreeMap;
 
@@ -1057,6 +1074,9 @@ mod tests {
         puts: RefCell<u32>,
         status_calls: RefCell<u32>,
         changes_proof_values: RefCell<bool>,
+        /// The database id that `status` lists: `DB_HEX`, or the database of the
+        /// proofs in the tests of `memory_verify`.
+        listed_database: RefCell<String>,
     }
 
     impl Fake {
@@ -1072,6 +1092,7 @@ mod tests {
                 puts: RefCell::new(0),
                 status_calls: RefCell::new(0),
                 changes_proof_values: RefCell::new(false),
+                listed_database: RefCell::new(DB_HEX.into()),
             }
         }
 
@@ -1080,9 +1101,7 @@ mod tests {
         /// ledger of eleven records.
         fn read_proof(&self, path: &str, value: &[u8]) -> ReadProof {
             let (owner, device) = (proof_owner(), SecretKey::from_seed([0x12; 32]));
-            let mut genesis = Genesis::new("memory", owner.public(), presets::own_subspace(), 1);
-            genesis.nonce = [0; 16];
-            let genesis = genesis.sign(&owner);
+            let genesis = proof_genesis();
             let db = genesis.id();
             let certificate = Cert {
                 issuer: owner.public(),
@@ -1216,13 +1235,13 @@ mod tests {
                 "status" => {
                     *self.status_calls.borrow_mut() += 1;
                     let mut db = Map::new();
-                    db.insert("id", Value::Text(DB_HEX.into()))
+                    db.insert("id", Value::Text(self.listed_database.borrow().clone()))
                         .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                     out.insert("device", Value::Text("dd".into()))
                         .insert("databases", Value::Array(vec![Value::Map(db)]));
                 }
                 "write.subspace" if self.answers_write_subspace => {
-                    out.insert("db", Value::Text(DB_HEX.into()))
+                    out.insert("db", Value::Text(self.listed_database.borrow().clone()))
                         .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                 }
                 "agent.key" => {
@@ -1656,12 +1675,22 @@ mod tests {
         SecretKey::from_seed([0x11; 32])
     }
 
+    /// The genesis of the database of the fake node's proofs.
+    fn proof_genesis() -> SignedGenesis {
+        let owner = proof_owner();
+        let mut genesis = Genesis::new("memory", owner.public(), presets::own_subspace(), 1);
+        genesis.nonce = [0; 16];
+        genesis.sign(&owner)
+    }
+
     /// A fake node that writes in the subspace of `proof_owner`, as a delegated node
     /// does, with `demo/greeting` stored.
     fn node_with_a_greeting() -> (Fake, Ctx) {
         let f = Fake::new();
         *f.writes_as.borrow_mut() = proof_owner().public().to_hex();
-        let c = ctx(Some(MemoryKey::from_bytes(&[5; 32]).unwrap()), true, false);
+        *f.listed_database.borrow_mut() = proof_genesis().id().to_hex();
+        let mut c = ctx(Some(MemoryKey::from_bytes(&[5; 32]).unwrap()), true, false);
+        c.db_prefix = proof_genesis().id().to_hex();
         call(
             &c,
             &|m| f.call(m),
@@ -1750,7 +1779,8 @@ mod tests {
         assert!(!changed["failures"].as_array().unwrap().is_empty());
         *f.changes_proof_values.borrow_mut() = false;
 
-        let elsewhere = ctx(Some(MemoryKey::from_bytes(&[5; 32]).unwrap()), true, false);
+        let mut elsewhere = ctx(Some(MemoryKey::from_bytes(&[5; 32]).unwrap()), true, false);
+        elsewhere.db_prefix = proof_genesis().id().to_hex();
         *f.writes_as.borrow_mut() = OWNER_HEX.into();
         let checked = call(
             &elsewhere,

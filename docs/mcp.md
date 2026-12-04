@@ -68,7 +68,7 @@ These are the checks in `checks`:
 | `entrySignature` | The signer's signature over the entry id verifies. |
 | `recordId` | The record id that the node gives is the hash of the entry. |
 | `value` | The value has the size and the BLAKE3 hash that the signed entry states. |
-| `key` | The entry is at the stored path of the key, and in the subspace of this memory (`shared`, or the subspace that the node writes in). |
+| `key` | The entry is in the database of this memory, at the stored path of the key, and in the subspace of this memory (`shared`, or the subspace that the node writes in). |
 | `inclusion` | The proof of inclusion leads from the entry id to `root`. |
 
 `verified` is `true` only when every check passes. Other fields:
@@ -84,6 +84,10 @@ These are the checks in `checks`:
   `agent agent-b` and the device name).
 - `failures` gives one sentence for each failed check. `proofBytes` is the size of the
   node's answer.
+
+Set `SAMEROOT_DB` to the full database id (64 hex digits) for a strong `key` check. Then
+the memory compares the entry's database with the id that you chose. With a prefix, it
+compares with the id that the node listed when the memory started.
 
 Certificates are not ledger records, so they have no proofs of inclusion. The entry id
 covers the id of the leaf certificate, and each certificate covers the id of its parent.

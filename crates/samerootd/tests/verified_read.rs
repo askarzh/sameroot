@@ -67,6 +67,7 @@ fn a_read_on_one_node_verifies_against_the_root_of_another() {
     let proof_bytes = answer.bytes("proof").expect("a proof");
     let read_proof = ReadProof::decode(proof_bytes).unwrap();
     let asked = AskedKey {
+        database: Some(db),
         subspace: Some(Subspace::Owner(me)),
         path: Path::parse("demo/greeting").unwrap(),
     };

@@ -614,6 +614,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 }
             };
             let asked = AskedKey {
+                database: db.as_deref().and_then(Digest::from_hex),
                 subspace: asked_subspace,
                 path: Path::parse(path).ok_or("bad path")?,
             };
@@ -1506,6 +1507,7 @@ mod tests {
             inclusion: trie.prove(&entry.id()),
         };
         let asked = AskedKey {
+            database: Some(genesis.id()),
             subspace: Some(Subspace::Owner(owner.public())),
             path,
         };

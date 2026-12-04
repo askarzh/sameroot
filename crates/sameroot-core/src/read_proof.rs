@@ -207,6 +207,10 @@ impl ReadVerdict {
 /// The key that a reader asked the node for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskedKey {
+    /// The database, when the reader knows its id (`None`: any database). Give the
+    /// full id that the reader chose, not one that the node names, so that a node
+    /// cannot answer with a sound entry of another database.
+    pub database: Option<Digest>,
     /// The subspace, when the reader knows it (`None`: any subspace).
     pub subspace: Option<Subspace>,
     /// The path.
@@ -298,12 +302,13 @@ pub fn verify_read(
         });
     }
 
-    checks.key = header.path == asked.path
+    checks.key = asked.database.is_none_or(|database| database == header.db)
+        && header.path == asked.path
         && asked
             .subspace
             .is_none_or(|subspace| subspace == header.subspace);
     if !checks.key {
-        failures.push("the entry is not at the asked key".into());
+        failures.push("the entry is not at the asked key (database, subspace and path)".into());
     }
 
     checks.inclusion = proof
@@ -460,6 +465,7 @@ mod tests {
 
     fn greeting(f: &Fixture) -> AskedKey {
         AskedKey {
+            database: Some(f.genesis.id()),
             subspace: Some(Subspace::Owner(f.owner.public())),
             path: Path::from_strs(["demo", "greeting"]),
         }
@@ -764,6 +770,16 @@ mod tests {
         };
         assert!(
             !verify_read(&proof, &proof.root, &other_subspace)
+                .unwrap()
+                .checks
+                .key
+        );
+        let other_database = AskedKey {
+            database: Some(Digest::ZERO),
+            ..greeting(&f)
+        };
+        assert!(
+            !verify_read(&proof, &proof.root, &other_database)
                 .unwrap()
                 .checks
                 .key
