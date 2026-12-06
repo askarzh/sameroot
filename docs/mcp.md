@@ -38,6 +38,13 @@ Keys are paths (`notes/topic`, `tasks/42`). Values are JSON, sealed before stora
 - `SAMEROOT_PLAIN_NAMES=1`: store key names as they are (values stay sealed).
 - `SAMEROOT_ALLOW_PLAINTEXT=1`: without a key, write unsealed values instead of
   refusing.
+- `SAMEROOT_WRITE_PREFIXES`: the names that this agent may write or delete, as a
+  comma-separated list of prefixes, e.g. `decisions/candy,inbox`. A prefix covers
+  whole components: `inbox` covers `inbox/owner/x`, not `inboxes/x`. Reads are not
+  limited. `memory_status` shows the list in `writes.onlyUnder`. Without it, the agent
+  may write every name.
+- `SAMEROOT_HTTP_TOKEN`: with `--http`, the bearer token that every request must carry
+  (see "Remote agents over HTTP").
 
 After a succession (`sameroot owner succeed`), `SAMEROOT_DB` may keep naming the old
 database: the node sends its requests to the successor it follows.
@@ -234,3 +241,34 @@ agy mcp add -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=agy sameroot "$(command -v sam
 Each agent machine needs a running node of the database. The node's device must be
 delegated by the owner (`sameroot owner delegate` / `sameroot cert add`), so that all
 devices write into the owner's subspace and `memory_get` finds the same keys.
+
+## Remote agents over HTTP
+
+An agent that cannot start a local process, such as Claude on the web or on a phone,
+reaches the memory over HTTP:
+
+```bash
+SAMEROOT_DB=<db> SAMEROOT_AGENT=claude-remote \
+SAMEROOT_WRITE_PREFIXES=decisions/candy,inbox SAMEROOT_HTTP_TOKEN=<random token> \
+  sameroot-mcp --http 172.17.0.1:8790
+```
+
+- It speaks MCP over streamable HTTP: each `POST /mcp` carries one JSON-RPC message
+  or a batch, and gets its answer as `application/json` (`202` for a notification).
+  Other methods get `405`, other paths `404`.
+- It serves one request at a time, on the machine of a node of the database.
+- Every request must carry `Authorization: Bearer <token>` when `SAMEROOT_HTTP_TOKEN`
+  is set. An address that is not loopback needs the token, or the server does not
+  start.
+- It has no login of its own. Put it behind a proxy that does the login (for example
+  OAuth) and that adds the token to each request it lets through. Do not publish the
+  address itself.
+- Give the remote agent a name of its own and the smallest `SAMEROOT_WRITE_PREFIXES`
+  that it needs. A remote agent reads content from outside, so a prompt injection can
+  make it call the tools: the prefixes stop it from writing the names that the other
+  agents follow, such as `rules/`.
+
+The write prefixes are a check in this server. The other nodes do not enforce them:
+the agent's certificate still covers the device's area. If a client may also use the
+memory from a local process, keep only one of the two routes in that client, so that
+its writes are signed by one agent.

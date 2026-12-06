@@ -22,6 +22,16 @@
 //!   signs its writes with a key of its own, certified by the device.
 //! - `SAMEROOT_PLAIN_NAMES=1`: store key names as they are (values are still sealed).
 //! - `SAMEROOT_ALLOW_PLAINTEXT=1`: write unsealed values when there is no key.
+//! - `SAMEROOT_WRITE_PREFIXES`: names that this agent may write or delete, as a
+//!   comma-separated list of prefixes such as `decisions/candy,inbox`. A prefix covers
+//!   whole components. Without it, the agent may write every name.
+//! - `SAMEROOT_HTTP_TOKEN`: with `--http`, the bearer token that every request must
+//!   carry. It is required when the address is not a loopback address.
+//!
+//! `sameroot-mcp --http <address:port>` speaks MCP over streamable HTTP instead of
+//! stdio: each `POST /mcp` carries one JSON-RPC message (or a batch) and gets its
+//! answer as `application/json`. It serves one request at a time and does no
+//! authentication of its own beyond the token: put it behind a proxy that does.
 //! - `SAMEROOT_SUBSPACE=shared`: use the shared subspace, for databases whose rules let
 //!   many writers write there (`public-shared`, `shared-writers`,
 //!   `namespace-per-writer`). Each agent writes under `agents/<its key>/`, signed by a
@@ -39,8 +49,10 @@
 //! `writesAs`), and opened with the subspace of their entry.
 
 use std::cell::RefCell;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use sameroot_core::cbor::{Map, Value};
 use sameroot_core::{AskedKey, Digest, Path, PublicKey, ReadProof, Subspace, verify_read};
@@ -79,6 +91,9 @@ struct Ctx {
     shared: bool,
     /// This agent's key in the shared subspace, once the node told it.
     own_writer: RefCell<Option<String>>,
+    /// `SAMEROOT_WRITE_PREFIXES`: the prefixes that this agent may write under, each
+    /// as its components; empty: every name.
+    write_prefixes: Vec<Vec<String>>,
 }
 
 /// The selected database, as the node's `status` told it.
@@ -383,6 +398,38 @@ impl Ctx {
              SAMEROOT_ALLOW_PLAINTEXT=1",
             key_path().display()
         ))
+    }
+
+    /// Refuses a write or a deletion of `name` outside `SAMEROOT_WRITE_PREFIXES`, when
+    /// the list is set. A prefix covers whole components: `inbox` covers `inbox/a`,
+    /// not `inboxes/a`.
+    fn check_name_writable(&self, name: &str) -> Result<(), String> {
+        if self.write_prefixes.is_empty() {
+            return Ok(());
+        }
+        let name_components: Vec<&str> = name.split('/').collect();
+        let covered = self.write_prefixes.iter().any(|prefix| {
+            name_components.len() > prefix.len()
+                && name_components
+                    .iter()
+                    .zip(prefix)
+                    .all(|(part, allowed)| part == allowed)
+        });
+        if covered {
+            return Ok(());
+        }
+        Err(format!(
+            "this agent may write only under {}: {name} is outside",
+            self.write_prefix_names().join(", ")
+        ))
+    }
+
+    /// The write prefixes as text, such as `decisions/candy/`.
+    fn write_prefix_names(&self) -> Vec<String> {
+        self.write_prefixes
+            .iter()
+            .map(|prefix| format!("{}/", prefix.join("/")))
+            .collect()
     }
 
     /// Reads stored bytes found at `path` in `subspace` (the node's text: `shared` or
@@ -761,11 +808,14 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                     _ => None,
                 })
                 .collect();
-            let subspace = if ctx.shared {
+            let mut subspace = if ctx.shared {
                 json!({ "subspace": "shared", "writer": ctx.writer_hex(None, rpc)? })
             } else {
                 json!({ "subspace": "owner" })
             };
+            if !ctx.write_prefixes.is_empty() {
+                subspace["onlyUnder"] = json!(ctx.write_prefix_names());
+            }
             Ok(json!({ "device": r.text("device").unwrap_or(""),
                        "offline": r.flag("offline") == Some(true), "databases": dbs,
                        "selected": ctx.db_prefix, "writes": subspace,
@@ -780,6 +830,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
         "memory_set" => {
             let key = arg(args, "key")?;
             let value = args.get("value").ok_or("`value` is required")?;
+            ctx.check_name_writable(key)?;
             let path = ctx.stored_path(&ctx.namespace(None, rpc)?, key);
             let mut prepared = ctx.seal(&path, key, value, rpc)?;
             let mut written = put_value(ctx, &path, &prepared.bytes, rpc)?;
@@ -908,6 +959,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
         "memory_delete" => {
             let key = arg(args, "key")?;
             ctx.check_writes_allowed()?;
+            ctx.check_name_writable(key)?;
             let path = match ctx.find(key, false, None, rpc)? {
                 Some(e) => e.text("path").unwrap_or(key).to_owned(),
                 None => ctx.stored_path(&ctx.namespace(None, rpc)?, key),
@@ -957,6 +1009,224 @@ fn handle(msg: &Json, ctx: &Ctx, rpc: Rpc) -> Option<Json> {
         Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
         Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
     })
+}
+
+/// The largest request body that the HTTP transport reads.
+const HTTP_BODY_LIMIT: usize = 8 * 1024 * 1024;
+/// The longest request line or header line that the HTTP transport reads.
+const HTTP_LINE_LIMIT: u64 = 16 * 1024;
+/// The most header lines in one request.
+const HTTP_HEADER_LIMIT: usize = 100;
+/// How long the HTTP transport waits for a slow client.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One HTTP request, with the parts that the transport uses.
+struct HttpRequest {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
+/// One HTTP response.
+struct HttpResponse {
+    status: u16,
+    reason: &'static str,
+    body: Vec<u8>,
+    allow_post_only: bool,
+}
+
+impl HttpResponse {
+    fn json(status: u16, reason: &'static str, body: &Json) -> Self {
+        HttpResponse {
+            status,
+            reason,
+            body: body.to_string().into_bytes(),
+            allow_post_only: false,
+        }
+    }
+
+    fn empty(status: u16, reason: &'static str) -> Self {
+        HttpResponse {
+            status,
+            reason,
+            body: Vec::new(),
+            allow_post_only: false,
+        }
+    }
+}
+
+/// Reads one line of at most `HTTP_LINE_LIMIT` bytes, without its line end.
+fn read_http_line(reader: &mut impl BufRead) -> Result<String, HttpResponse> {
+    let mut line = String::new();
+    let read = reader
+        .take(HTTP_LINE_LIMIT)
+        .read_line(&mut line)
+        .map_err(|_| HttpResponse::empty(400, "Bad Request"))?;
+    if read == 0 || !line.ends_with('\n') {
+        return Err(HttpResponse::empty(400, "Bad Request"));
+    }
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Reads one HTTP/1.1 request; a refusal is the response to send instead.
+fn read_http_request(reader: &mut impl BufRead) -> Result<HttpRequest, HttpResponse> {
+    let request_line = read_http_line(reader)?;
+    let mut parts = request_line.split_whitespace();
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return Err(HttpResponse::empty(400, "Bad Request"));
+    };
+    let path = target.split('?').next().unwrap_or("").to_owned();
+    let mut authorization = None;
+    let mut content_length = 0;
+    for _ in 0..=HTTP_HEADER_LIMIT {
+        let line = read_http_line(reader)?;
+        if line.is_empty() {
+            if content_length > HTTP_BODY_LIMIT {
+                return Err(HttpResponse::empty(413, "Content Too Large"));
+            }
+            let mut body = vec![0; content_length];
+            reader
+                .read_exact(&mut body)
+                .map_err(|_| HttpResponse::empty(400, "Bad Request"))?;
+            return Ok(HttpRequest {
+                method: method.to_owned(),
+                path,
+                authorization,
+                body,
+            });
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(HttpResponse::empty(400, "Bad Request"));
+        };
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "content-length" => {
+                content_length = value
+                    .parse()
+                    .map_err(|_| HttpResponse::empty(400, "Bad Request"))?;
+            }
+            "transfer-encoding" => return Err(HttpResponse::empty(411, "Length Required")),
+            "authorization" => authorization = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    Err(HttpResponse::empty(431, "Request Header Fields Too Large"))
+}
+
+/// Compares two secrets in a time that does not depend on where they differ.
+fn same_secret(given: &[u8], expected: &[u8]) -> bool {
+    given.len() == expected.len()
+        && given
+            .iter()
+            .zip(expected)
+            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+            == 0
+}
+
+/// Answers one HTTP request: `POST /mcp` with one JSON-RPC message or a batch.
+fn respond(request: &HttpRequest, token: Option<&str>, ctx: &Ctx, rpc: Rpc) -> HttpResponse {
+    if let Some(token) = token {
+        let expected = format!("Bearer {token}");
+        let given = request.authorization.as_deref().unwrap_or("");
+        if !same_secret(given.as_bytes(), expected.as_bytes()) {
+            return HttpResponse::empty(401, "Unauthorized");
+        }
+    }
+    if request.path != "/mcp" {
+        return HttpResponse::empty(404, "Not Found");
+    }
+    if request.method != "POST" {
+        let mut refusal = HttpResponse::empty(405, "Method Not Allowed");
+        refusal.allow_post_only = true;
+        return refusal;
+    }
+    let message = match serde_json::from_slice::<Json>(&request.body) {
+        Ok(message) => message,
+        Err(e) => {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({ "jsonrpc": "2.0", "id": null,
+                         "error": { "code": -32700, "message": format!("parse error: {e}") } }),
+            );
+        }
+    };
+    let reply = match &message {
+        Json::Array(batch) if batch.is_empty() => {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({ "jsonrpc": "2.0", "id": null,
+                         "error": { "code": -32600, "message": "empty batch" } }),
+            );
+        }
+        Json::Array(batch) => {
+            let replies: Vec<Json> = batch.iter().filter_map(|m| handle(m, ctx, rpc)).collect();
+            (!replies.is_empty()).then_some(Json::Array(replies))
+        }
+        single => handle(single, ctx, rpc),
+    };
+    match reply {
+        Some(reply) => HttpResponse::json(200, "OK", &reply),
+        None => HttpResponse::empty(202, "Accepted"),
+    }
+}
+
+fn write_http_response(writer: &mut impl Write, response: &HttpResponse) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        response.reason,
+        response.body.len()
+    );
+    if !response.body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    if response.allow_post_only {
+        head.push_str("Allow: POST\r\n");
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes())?;
+    writer.write_all(&response.body)?;
+    writer.flush()
+}
+
+/// Serves MCP over streamable HTTP at `address`, one request at a time.
+fn serve_http(address: &str, token: Option<&str>, ctx: &Ctx, rpc: Rpc) -> std::io::Result<()> {
+    let listener = TcpListener::bind(address)?;
+    let bound = listener.local_addr()?;
+    if token.is_none() && !bound.ip().is_loopback() {
+        return Err(std::io::Error::other(
+            "an address that is not loopback needs SAMEROOT_HTTP_TOKEN",
+        ));
+    }
+    eprintln!("sameroot-mcp: MCP over HTTP at http://{bound}/mcp");
+    for connection in listener.incoming() {
+        let Ok(stream) = connection else { continue };
+        if stream.set_read_timeout(Some(HTTP_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(HTTP_TIMEOUT)).is_err()
+        {
+            continue;
+        }
+        let response = match read_http_request(&mut BufReader::new(&stream)) {
+            Ok(request) => respond(&request, token, ctx, rpc),
+            Err(refusal) => refusal,
+        };
+        if let Err(e) = write_http_response(&mut &stream, &response) {
+            eprintln!("sameroot-mcp: HTTP response: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// `SAMEROOT_WRITE_PREFIXES` as lists of components.
+fn write_prefixes_from(text: &str) -> Vec<Vec<String>> {
+    text.split(',')
+        .map(|prefix| prefix.trim().trim_matches('/'))
+        .filter(|prefix| !prefix.is_empty())
+        .map(|prefix| prefix.split('/').map(str::to_owned).collect())
+        .collect()
 }
 
 fn main() {
@@ -1023,7 +1293,24 @@ fn main() {
         db: RefCell::new(None),
         shared,
         own_writer: RefCell::new(None),
+        write_prefixes: write_prefixes_from(
+            &std::env::var("SAMEROOT_WRITE_PREFIXES").unwrap_or_default(),
+        ),
     };
+    if args.first().map(String::as_str) == Some("--http") {
+        let Some(address) = args.get(1) else {
+            eprintln!("usage: sameroot-mcp --http <address:port>");
+            std::process::exit(2);
+        };
+        let token = std::env::var("SAMEROOT_HTTP_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty());
+        if let Err(e) = serve_http(address, token.as_deref(), &ctx, &node_rpc) {
+            eprintln!("sameroot-mcp: --http {address}: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -1262,7 +1549,204 @@ mod tests {
             db: RefCell::new(None),
             shared: false,
             own_writer: RefCell::new(None),
+            write_prefixes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn writes_outside_the_write_prefixes_are_refused() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let mut c = ctx(Some(MemoryKey::from_bytes(&[9; 32]).unwrap()), true, false);
+        c.write_prefixes = write_prefixes_from(" decisions/candy/ , inbox ,");
+        call(
+            &c,
+            &rpc,
+            "memory_set",
+            json!({ "key": "decisions/candy/mqtt", "value": 1 }),
+        );
+        call(
+            &c,
+            &rpc,
+            "memory_set",
+            json!({ "key": "inbox/owner/x", "value": 2 }),
+        );
+        for outside in [
+            "rules/x",
+            "decisions/candyx/y",
+            "decisions/candy",
+            "inboxes/a",
+        ] {
+            let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": { "name": "memory_set",
+                                          "arguments": { "key": outside, "value": 3 } } });
+            let r = handle(&msg, &c, &rpc).unwrap();
+            assert_eq!(r["result"]["isError"], json!(true), "{outside}: {r}");
+        }
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": { "name": "memory_delete", "arguments": { "key": "rules/x" } } });
+        assert_eq!(
+            handle(&msg, &c, &rpc).unwrap()["result"]["isError"],
+            json!(true)
+        );
+        assert_eq!(f.store.borrow().len(), 2);
+    }
+
+    fn http_request(
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+        body: &str,
+    ) -> HttpRequest {
+        HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            authorization: authorization.map(str::to_owned),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn http_answers_a_post_to_mcp_and_refuses_the_rest() {
+        let c = ctx(Some(MemoryKey::generate()), true, false);
+        let no_node = |_: Map| -> Result<Map, String> { Err("no node".into()) };
+        let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let answered = respond(
+            &http_request("POST", "/mcp", None, ping),
+            None,
+            &c,
+            &no_node,
+        );
+        assert_eq!(answered.status, 200);
+        let reply: Json = serde_json::from_slice(&answered.body).unwrap();
+        assert_eq!(reply["id"], json!(3));
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert_eq!(
+            respond(
+                &http_request("POST", "/mcp", None, note),
+                None,
+                &c,
+                &no_node
+            )
+            .status,
+            202
+        );
+        let batch = format!("[{ping},{note}]");
+        let batched = respond(
+            &http_request("POST", "/mcp", None, &batch),
+            None,
+            &c,
+            &no_node,
+        );
+        assert_eq!(
+            serde_json::from_slice::<Json>(&batched.body)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            respond(&http_request("GET", "/mcp", None, ""), None, &c, &no_node).status,
+            405
+        );
+        assert_eq!(
+            respond(
+                &http_request("POST", "/other", None, ping),
+                None,
+                &c,
+                &no_node
+            )
+            .status,
+            404
+        );
+        assert_eq!(
+            respond(&http_request("POST", "/mcp", None, "{"), None, &c, &no_node).status,
+            400
+        );
+        assert_eq!(
+            respond(
+                &http_request("POST", "/mcp", None, ping),
+                Some("t0k"),
+                &c,
+                &no_node
+            )
+            .status,
+            401
+        );
+        let wrong = Some("Bearer t0x");
+        assert_eq!(
+            respond(
+                &http_request("POST", "/mcp", wrong, ping),
+                Some("t0k"),
+                &c,
+                &no_node
+            )
+            .status,
+            401
+        );
+        let right = Some("Bearer t0k");
+        assert_eq!(
+            respond(
+                &http_request("POST", "/mcp", right, ping),
+                Some("t0k"),
+                &c,
+                &no_node
+            )
+            .status,
+            200
+        );
+    }
+
+    #[test]
+    fn http_requests_are_read_with_limits() {
+        let raw = "POST /mcp?x=1 HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer k\r\nContent-Length: 2\r\n\r\n{}";
+        let request = read_http_request(&mut raw.as_bytes()).ok().unwrap();
+        assert_eq!(
+            (request.method.as_str(), request.path.as_str()),
+            ("POST", "/mcp")
+        );
+        assert_eq!(request.authorization.as_deref(), Some("Bearer k"));
+        assert_eq!(request.body, b"{}");
+        let chunked = "POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            read_http_request(&mut chunked.as_bytes())
+                .err()
+                .unwrap()
+                .status,
+            411
+        );
+        let large = format!(
+            "POST /mcp HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            HTTP_BODY_LIMIT + 1
+        );
+        assert_eq!(
+            read_http_request(&mut large.as_bytes())
+                .err()
+                .unwrap()
+                .status,
+            413
+        );
+        let short = "POST /mcp HTTP/1.1\r\nContent-Length: 9\r\n\r\n{}";
+        assert_eq!(
+            read_http_request(&mut short.as_bytes())
+                .err()
+                .unwrap()
+                .status,
+            400
+        );
+        let mut response = Vec::new();
+        write_http_response(
+            &mut response,
+            &HttpResponse::json(200, "OK", &json!({ "a": 1 })),
+        )
+        .unwrap();
+        let text = String::from_utf8(response).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("\r\n\r\n{\"a\":1}"), "{text}");
     }
 
     fn shared_ctx(key_bytes: &[u8; 32], own_writer: Option<&str>) -> Ctx {
