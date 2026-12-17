@@ -88,9 +88,9 @@ signs its writes with its own key. Use it when the `memory_*` tools are availabl
 | `handoff/<project>/` | The state of work that is not finished | The agent that stops | When the work is done |
 | `inbox/owner/` | Questions and results for the owner | Agents and background jobs | When the owner has seen it |
 
-An agent writes a key with `memory_set`. To put the block, or parts of it, into
-`rules/` keys, ask one of your agents to write them. Agents with no instruction file
-then find the rules too.
+An agent writes a key with `memory_set`. To put more rules into `rules/` keys, ask one
+of your agents to write them. Each agent with the block reads them at the start of a
+task.
 
 ## Security
 

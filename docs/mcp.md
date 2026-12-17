@@ -25,8 +25,8 @@ depth of a key. Don't store credentials.
 
 Keys are paths (`notes/topic`, `tasks/42`). Values are JSON, sealed before storage.
 
-At connect time the server tells each agent to list `rules/` and to read the keys that
-apply. [agent-instructions.md](agent-instructions.md) gives a block for `CLAUDE.md` or
+The server does not tell agents how to organize the memory.
+[agent-instructions.md](agent-instructions.md) gives a block for `CLAUDE.md` or
 `AGENTS.md`: the key prefixes, hand-offs, and the records that an agent must keep
 correct.
 

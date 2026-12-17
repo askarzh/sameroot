@@ -67,8 +67,7 @@ the user's other machines within about a second), memory_get reads one key, memo
 prefix, memory_delete deletes, memory_provenance tells who wrote a key and when, memory_verify checks \
 the signatures and the proof of inclusion of a key's value here, against a root that may come from \
 another machine. Values and key names are encrypted with the user's memory key (memory_status shows it); the depth of a key, who wrote it \
-and when stay visible to the nodes. Still don't store credentials. At the start of a task, list \
-`rules/` and read the keys that apply: they hold the user's rules for this memory.";
+and when stay visible to the nodes. Still don't store credentials.";
 
 /// The marker of the envelope that carries the real name inside a sealed value.
 const ENVELOPE: &str = "$sameroot";
@@ -2307,12 +2306,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-        assert!(
-            init["result"]["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("list `rules/`")
-        );
         assert!(
             handle(
                 &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
