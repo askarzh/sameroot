@@ -42,7 +42,8 @@ Keys are paths (`notes/topic`, `tasks/42`). Values are JSON, sealed before stora
   comma-separated list of prefixes, e.g. `decisions/candy,inbox`. A prefix covers
   whole components: `inbox` covers `inbox/owner/x`, not `inboxes/x`. Reads are not
   limited. `memory_status` shows the list in `writes.onlyUnder`. Without it, the agent
-  may write every name.
+  may write every name. A setting that names no prefix, such as `""`, `,` or `/`, is
+  an error, and the server does not start.
 - `SAMEROOT_HTTP_TOKEN`: with `--http`, the bearer token that every request must carry
   (see "Remote agents over HTTP").
 
@@ -255,11 +256,16 @@ SAMEROOT_WRITE_PREFIXES=decisions/candy,inbox SAMEROOT_HTTP_TOKEN=<random token>
 
 - It speaks MCP over streamable HTTP: each `POST /mcp` carries one JSON-RPC message
   or a batch, and gets its answer as `application/json` (`202` for a notification).
-  Other methods get `405`, other paths `404`.
+  Other methods get `405`, other paths `404`. A request without
+  `Content-Type: application/json` gets `415`.
 - It serves one request at a time, on the machine of a node of the database.
 - Every request must carry `Authorization: Bearer <token>` when `SAMEROOT_HTTP_TOKEN`
   is set. An address that is not loopback needs the token, or the server does not
   start.
+- Without a token, the server answers only requests from its own machine: `Host` must
+  be `localhost` or a loopback address, and an `Origin`, when given, must be one too.
+  Other requests get `403`. This stops a web page in a browser on that machine, also
+  after DNS rebinding.
 - It has no login of its own. Put it behind a proxy that does the login (for example
   OAuth) and that adds the token to each request it lets through. Do not publish the
   address itself.
