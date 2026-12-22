@@ -13,6 +13,9 @@ use sameroot_rpc::{Fields, request};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// A node that needs longer for one answer hangs.
+const ANSWER_LIMIT: Duration = Duration::from_secs(120);
+
 /// A node process with its own home; killed when dropped.
 pub struct Daemon {
     pub home: PathBuf,
@@ -79,8 +82,48 @@ impl Daemon {
         std::fs::read_to_string(self.home.join("log")).unwrap_or_default()
     }
 
+    /// Panics with the state of the node when no answer comes within [`ANSWER_LIMIT`].
     pub fn try_call(&self, req: Map) -> std::io::Result<Map> {
-        sameroot_rpc::call(&self.home.join("samerootd.sock"), &req)
+        let op = req.text("op").unwrap_or_default().to_owned();
+        let socket = self.home.join("samerootd.sock");
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer_tx.send(sameroot_rpc::call(&socket, &req)));
+        answer_rx.recv_timeout(ANSWER_LIMIT).unwrap_or_else(|_| {
+            panic!(
+                "no answer to `{op}` from {}\nthreads:\n{}\nlog:\n{}",
+                self.home.display(),
+                self.threads(),
+                self.log()
+            )
+        })
+    }
+
+    /// Name, state and kernel wait of each thread of the node (Linux only).
+    fn threads(&self) -> String {
+        let Some(child) = &self.child else {
+            return "not running".to_owned();
+        };
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{}/task", child.id())) else {
+            return "unknown".to_owned();
+        };
+        let mut lines: Vec<String> = tasks
+            .flatten()
+            .map(|task| {
+                let read = |file: &str| {
+                    std::fs::read_to_string(task.path().join(file)).unwrap_or_default()
+                };
+                let status = read("status");
+                let state = status.lines().find(|l| l.starts_with("State:"));
+                format!(
+                    "{} {} {}",
+                    read("comm").trim(),
+                    state.unwrap_or_default(),
+                    read("wchan").trim()
+                )
+            })
+            .collect();
+        lines.sort();
+        lines.join("\n")
     }
 
     pub fn call(&self, req: Map) -> Map {
