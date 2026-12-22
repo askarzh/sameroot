@@ -137,7 +137,8 @@ claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claud
 
 Codex and Antigravity are registered the same way; see [docs/mcp.md](docs/mcp.md).
 With `SAMEROOT_AGENT` each agent signs with a key of its own, so one agent can be
-revoked without the others.
+revoked without the others. To tell the agents how to use the memory, copy the block in
+[docs/agent-instructions.md](docs/agent-instructions.md) into their instruction files.
 
 [docs/operations.md](docs/operations.md) covers the rest:
 - running more devices;
@@ -404,6 +405,7 @@ the ledger sees it. [GIF](docs/media/agents-tictactoe.gif) ·
 | [docs/threat-model.md](docs/threat-model.md) | What is protected, from whom, and what isn't |
 | [docs/operations.md](docs/operations.md) | Devices, agents, revocation, succession, relays, services |
 | [docs/mcp.md](docs/mcp.md) | Shared memory for agents: tools, encryption, hidden names, registration |
+| [docs/agent-instructions.md](docs/agent-instructions.md) | A block for the agents' instruction files: key prefixes, hand-offs, records to keep correct |
 | [docs/design/0003-ledger.md](docs/design/0003-ledger.md) | The ledger: trie, rules, resolution, replication |
 | [docs/design/0004-authority-and-succession.md](docs/design/0004-authority-and-succession.md) | Authority, revocation, proof of work, succession (accepted; §12 lists what is built) |
 | [docs/design/0001-architecture.md](docs/design/0001-architecture.md) | The original architecture; amended by 0003 (its §12 lists how) |

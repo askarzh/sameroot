@@ -25,6 +25,11 @@ depth of a key. Don't store credentials.
 
 Keys are paths (`notes/topic`, `tasks/42`). Values are JSON, sealed before storage.
 
+The server does not tell agents how to organize the memory.
+[agent-instructions.md](agent-instructions.md) gives a block for `CLAUDE.md` or
+`AGENTS.md`: the key prefixes, hand-offs, and the records that an agent must keep
+correct.
+
 ## Configuration
 
 - `SAMEROOT_HOME`: the node's home (default `~/.sameroot`).
