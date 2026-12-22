@@ -43,7 +43,7 @@ each card is its node's fingerprint, so the same colour means the same records.
    `sha256sum`.
 
    ```bash
-   VERSION=v0.2.5
+   VERSION=v0.3.0
    TARGET=x86_64-unknown-linux-gnu
    ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
    curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE

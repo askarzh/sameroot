@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "sameroot"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "sameroot-core",
  "sameroot-rpc",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "sameroot-core"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "sameroot-mcp"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "sameroot-core",
  "sameroot-rpc",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "sameroot-rpc"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "sameroot-core",
  "tokio",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "sameroot-seal"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -3150,7 +3150,7 @@ dependencies = [
 
 [[package]]
 name = "sameroot-store"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "redb",
  "sameroot-core",
@@ -3159,7 +3159,7 @@ dependencies = [
 
 [[package]]
 name = "sameroot-sync"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "samerootd"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
