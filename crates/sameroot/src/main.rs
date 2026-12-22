@@ -1203,6 +1203,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 max_value,
                 access,
                 validity,
+                void_work,
                 rule,
                 negate,
             } = create_db_options(options)?;
@@ -1216,6 +1217,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             .ok_or("bad device key")?;
             let mut genesis = Genesis::new(&name, owner.public(), access, now_ms());
             genesis.contract.validity = validity;
+            genesis.limits.void_work = void_work;
             genesis.contract.resolution = Resolution { rule, negate };
             check_owner_writes_free(&genesis)?;
             if let Some(m) = max_value {
@@ -1320,6 +1322,7 @@ struct CreateDbOptions {
     max_value: Option<u64>,
     access: Value,
     validity: Value,
+    void_work: Option<u64>,
     rule: Rule,
     negate: NegateRight,
 }
@@ -1371,7 +1374,7 @@ fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
         .unwrap_or_default();
     let access_name = values.get("--access").copied().unwrap_or("own-subspace");
     let is_open_project = access_name == "open-project";
-    let (access, validity) = match values.get("--rules") {
+    let (access, validity, void_work) = match values.get("--rules") {
         Some(file) => {
             let replaced = ["--access", "--writers", "--price", "--price-above"]
                 .into_iter()
@@ -1392,6 +1395,7 @@ fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
             (
                 access_program(access_name, &writers, put_only)?,
                 price.map_or_else(presets::always, presets::priced),
+                price.map(|price| price.bits),
             )
         }
     };
@@ -1412,6 +1416,7 @@ fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
         max_value,
         access,
         validity,
+        void_work,
         rule,
         negate,
     })
@@ -1454,10 +1459,10 @@ fn price_option(
     Ok(Some(sameroot_core::logic::presets::Price { bits, above }))
 }
 
-/// The `access` and `validity` programs of a JSON object with these two fields;
-/// `validity` may be absent. Strings are text, `{"bytes": "<hex>"}` is a byte string such
+/// The `access` and `validity` programs and the price of a void, `voidWork`, of a JSON
+/// object with these fields; the last two may be absent. Strings are text, `{"bytes": "<hex>"}` is a byte string such
 /// as a key, and an object with one other field calls that operator of Logic 1.
-fn programs_from_json(text: &str) -> Result<(Value, Value), String> {
+fn programs_from_json(text: &str) -> Result<(Value, Value, Option<u64>), String> {
     use serde_json::Value as Json;
     fn program(json: &Json) -> Result<Value, String> {
         Ok(match json {
@@ -1495,9 +1500,11 @@ fn programs_from_json(text: &str) -> Result<(Value, Value), String> {
         .ok_or("the file must be an object with \"access\" and \"validity\"")?;
     if let Some(unknown) = fields
         .keys()
-        .find(|k| !matches!(&***k, "access" | "validity"))
+        .find(|k| !matches!(&***k, "access" | "validity" | "voidWork"))
     {
-        return Err(format!("unknown field {unknown}: use access and validity"));
+        return Err(format!(
+            "unknown field {unknown}: use access, validity and voidWork"
+        ));
     }
     let checked = |name: &str, json: &Json| {
         let program = program(json).map_err(|e| format!("{name}: {e}"))?;
@@ -1512,7 +1519,15 @@ fn programs_from_json(text: &str) -> Result<(Value, Value), String> {
         Some(json) => checked("validity", json)?,
         None => sameroot_core::logic::presets::always(),
     };
-    Ok((access, validity))
+    let void_work = fields
+        .get("voidWork")
+        .map(|bits| {
+            bits.as_u64()
+                .filter(|bits| (1..=64).contains(bits))
+                .ok_or("voidWork: a price is a number of bits from 1 to 64")
+        })
+        .transpose()?;
+    Ok((access, validity, void_work))
 }
 
 /// Refuses rules under which the owner cannot write their own subspace without work:
@@ -1642,7 +1657,8 @@ mod tests {
                     {{ ">=": [{{ "var": ["work"] }}, 20] }}] }} }}"#,
             writer.to_hex()
         );
-        let (access, validity) = programs_from_json(&text).unwrap();
+        let (access, validity, void_work) = programs_from_json(&text).unwrap();
+        assert_eq!(void_work, None);
         assert_eq!(access, presets::allowlist(&[writer]));
         assert_eq!(
             validity,
@@ -1651,12 +1667,15 @@ mod tests {
                 above: None
             })
         );
-        let (_, default_validity) = programs_from_json(r#"{ "access": true }"#).unwrap();
+        let (_, default_validity, void_work) =
+            programs_from_json(r#"{ "access": true, "voidWork": 22 }"#).unwrap();
+        assert_eq!(void_work, Some(22));
         assert_eq!(default_validity, presets::always());
         for refused in [
             "[]",
             r#"{ "validity": true }"#,
             r#"{ "access": true, "acess": true }"#,
+            r#"{ "access": true, "voidWork": 0 }"#,
             r#"{ "access": { "spend": [1, 2] } }"#,
             r#"{ "access": { "==": [1] } }"#,
             r#"{ "access": { "==": [1, -1] } }"#,
@@ -1677,7 +1696,7 @@ mod tests {
             above: None,
         });
         check_owner_writes_free(&genesis).unwrap();
-        let (_, everyone_pays) = programs_from_json(
+        let (_, everyone_pays, _) = programs_from_json(
             r#"{ "access": true, "validity": { ">=": [{ "var": "work" }, 9] } }"#,
         )
         .unwrap();

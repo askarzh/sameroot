@@ -381,6 +381,25 @@ impl Void {
         }
     }
 
+    /// Sets `work` as [`Void::mine`] does, but it encodes the void only twice. Returns
+    /// false when `stop` asks to give up.
+    pub fn search_work(&mut self, bits: u32, stop: &dyn Fn() -> bool) -> bool {
+        if crate::hash::work_bits(&self.id()) >= bits {
+            return true;
+        }
+        let encoded_with = |nonce| {
+            let mut void = self.clone();
+            void.work = nonce;
+            cbor::encode(&void.to_value())
+        };
+        let Some(nonce) = crate::hash::search_nonce(context::VOID, &encoded_with, bits, stop)
+        else {
+            return false;
+        };
+        self.work = nonce;
+        true
+    }
+
     /// Signs the void.
     pub fn sign(self, key: &SecretKey) -> SignedVoid {
         let sig = key.sign(&self.id());

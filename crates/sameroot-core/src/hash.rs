@@ -72,6 +72,36 @@ impl fmt::Display for Digest {
     }
 }
 
+/// A nonce with which an object's id has at least `bits` leading zero bits.
+/// `encoded_with` gives the canonical bytes of the object with a nonce; it runs only
+/// twice, to find where the nonce stands. `None` when `stop` asks to give up; it is
+/// asked every few thousand ids.
+pub(crate) fn search_nonce(
+    context: &str,
+    encoded_with: &dyn Fn(u64) -> Vec<u8>,
+    bits: u32,
+    stop: &dyn Fn() -> bool,
+) -> Option<u64> {
+    const IDS_BETWEEN_STOP_CHECKS: u64 = 1 << 14;
+    const EVERY_BYTE_ONE: u64 = 0x0101_0101_0101_0101;
+    let mut encoding = encoded_with(EVERY_BYTE_ONE);
+    let nonce_start = encoding
+        .iter()
+        .zip(&encoded_with(!EVERY_BYTE_ONE))
+        .position(|(a, b)| a != b)
+        .expect("two nonces have two encodings");
+    for nonce in EVERY_BYTE_ONE.. {
+        encoding[nonce_start..nonce_start + 8].copy_from_slice(&nonce.to_be_bytes());
+        if work_bits(&Digest::derive(context, &encoding)) >= bits {
+            return Some(nonce);
+        }
+        if nonce % IDS_BETWEEN_STOP_CHECKS == 0 && stop() {
+            break;
+        }
+    }
+    None
+}
+
 /// Lowercase hex of `bytes`.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()

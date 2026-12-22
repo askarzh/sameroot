@@ -202,6 +202,7 @@ fn an_open_project_takes_paid_records_of_strangers_and_its_owner_can_cancel_them
         above: Some((100, 40)),
     });
     genesis.contract.resolution.negate = NegateRight::Both;
+    genesis.limits.void_work = Some(40);
     let genesis = genesis.sign(&owner);
     let db = genesis.id();
     add_database(&maintainer, &owner, &genesis);
@@ -266,6 +267,27 @@ fn an_open_project_takes_paid_records_of_strangers_and_its_owner_can_cancel_them
         Some(true),
         "a stranger cancelled a rule"
     );
+
+    let stranger = SecretKey::from_seed([0x75; 32]);
+    let unpaid = Void::of_key(db, stranger.public()).sign(&stranger);
+    let mut add = request("void.add");
+    add.insert("void", Value::Bytes(unpaid.encode()));
+    let refused = contributor.try_call(add).unwrap();
+    let message = refused.text("error").unwrap_or("").to_owned();
+    assert!(message.contains("work"), "{message}");
+
+    ok_put(maintainer.put_as("claude", "notes/agent", b"by an agent"));
+    let agent = maintainer
+        .certs()
+        .iter()
+        .find(|c| c.text("name") == Some("agent claude"))
+        .and_then(|c| c.text("id"))
+        .unwrap()
+        .to_owned();
+    let mut void = request("void.sign");
+    void.insert("cert", Value::Text(agent))
+        .insert("total", Value::Bool(true));
+    maintainer.call(void);
 }
 
 fn ok_put(answer: Map) -> String {

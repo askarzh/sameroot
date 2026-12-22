@@ -557,6 +557,10 @@ mod tests {
         mined.mine(8);
         let mined = mined.sign(&w.device);
         assert!(verify_void(&g, &gdb, &mined, &lookup, None).is_ok());
+        let mut searched = plain.void;
+        assert!(searched.search_work(12, &|| false));
+        assert!(work_bits(&searched.id()) >= 12);
+        assert!(verify_void(&g, &gdb, &searched.sign(&w.device), &lookup, None).is_ok());
     }
 
     #[test]

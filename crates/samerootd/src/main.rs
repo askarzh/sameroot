@@ -237,7 +237,12 @@ impl Drop for StopWhenDropped {
 
 /// `header` with the work of `needed` leading zero bits, done outside the async
 /// threads. More than `most` bits is an error.
-async fn work_for_write(mut header: Header, needed: u32, most: u32) -> Result<Header, String> {
+async fn work_for_write<T: Send + 'static>(
+    mut record: T,
+    search_work: fn(&mut T, u32, &dyn Fn() -> bool) -> bool,
+    needed: u32,
+    most: u32,
+) -> Result<T, String> {
     if needed > most {
         return Err(format!(
             "the rules of this database ask for {needed} bits of work for this write, and this \
@@ -248,9 +253,10 @@ async fn work_for_write(mut header: Header, needed: u32, most: u32) -> Result<He
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _stop_when_dropped = StopWhenDropped(stop.clone());
     tokio::task::spawn_blocking(move || {
-        header
-            .search_work(needed, &|| stop.load(std::sync::atomic::Ordering::Relaxed))
-            .then_some(header)
+        search_work(&mut record, needed, &|| {
+            stop.load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .then_some(record)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1800,7 +1806,7 @@ impl Node {
         let chain_root = w.chain.last().map_or(header.signer, |c| c.cert.issuer);
         let needed_work = required_work(&genesis.genesis, &header, &chain_root).unwrap_or(0);
         if needed_work > 0 {
-            header = work_for_write(header, needed_work, max_work()).await?;
+            header = work_for_write(header, Header::search_work, needed_work, max_work()).await?;
         }
         let entry = header.sign(&w.key);
         // The value first, committed: a peer that gets the record can fetch the value
@@ -2278,6 +2284,23 @@ impl Node {
         }
         keep.sort();
         Ok((keep, dropped))
+    }
+
+    /// The key that issued the first certificate of `cert`'s chain, if this node holds
+    /// the chain: a void under the owner's authority needs no work.
+    fn certificate_root(&self, db: &Digest, cert: &Digest) -> Result<Option<PublicKey>, String> {
+        let certs = self.store().certs(db).map_err(|e| e.to_string())?;
+        let mut id = *cert;
+        for _ in 0..certs.len() {
+            let Some(link) = certs.iter().find(|c| c.id() == id) else {
+                return Ok(None);
+            };
+            match link.cert.parent {
+                None => return Ok(Some(link.cert.issuer)),
+                Some(parent) => id = parent,
+            }
+        }
+        Ok(None)
     }
 
     /// Admits a void with its keep list and sends it to the database's peers.
@@ -2922,9 +2945,10 @@ impl Node {
                     .map_err(|e| e.to_string())?
                     .ok_or("unknown database")?;
                 if let Some(bits) = genesis.genesis.limits.void_work
-                    && genesis.genesis.owner != self.device.public()
+                    && self.certificate_root(&db, &cert)? != Some(genesis.genesis.owner)
                 {
-                    void.mine(bits.min(32) as u32);
+                    let bits = u32::try_from(bits).unwrap_or(u32::MAX);
+                    void = work_for_write(void, Void::search_work, bits, max_work()).await?;
                 }
                 let signed = void.sign(&self.device);
                 let id = self.add_void(&signed, keep.as_deref())?;

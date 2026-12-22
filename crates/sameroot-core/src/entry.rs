@@ -290,34 +290,23 @@ impl Header {
     }
 
     /// Sets `work` so that the entry id has at least `bits` leading zero bits, as
-    /// [`Header::mine`] does, but it encodes the header only once. Returns false when
-    /// `stop` asks to give up; it is asked every few thousand ids.
+    /// [`Header::mine`] does, but it encodes the header only twice. Returns false when
+    /// `stop` asks to give up.
     pub fn search_work(&mut self, bits: u32, stop: &dyn Fn() -> bool) -> bool {
-        const IDS_BETWEEN_STOP_CHECKS: u64 = 1 << 14;
-        const EVERY_BYTE_ONE: u64 = 0x0101_0101_0101_0101;
         if crate::hash::work_bits(&self.id()) >= bits {
             return true;
         }
-        self.work = !EVERY_BYTE_ONE;
-        let other_encoding = self.encode();
-        self.work = EVERY_BYTE_ONE;
-        let mut encoding = self.encode();
-        let nonce_start = encoding
-            .iter()
-            .zip(&other_encoding)
-            .position(|(a, b)| a != b)
-            .expect("two nonces have two encodings");
-        for nonce in EVERY_BYTE_ONE.. {
-            encoding[nonce_start..nonce_start + 8].copy_from_slice(&nonce.to_be_bytes());
-            if crate::hash::work_bits(&Digest::derive(context::ENTRY, &encoding)) >= bits {
-                self.work = nonce;
-                return true;
-            }
-            if nonce % IDS_BETWEEN_STOP_CHECKS == 0 && stop() {
-                break;
-            }
-        }
-        false
+        let encoded_with = |nonce| {
+            let mut header = self.clone();
+            header.work = nonce;
+            header.encode()
+        };
+        let Some(nonce) = crate::hash::search_nonce(context::ENTRY, &encoded_with, bits, stop)
+        else {
+            return false;
+        };
+        self.work = nonce;
+        true
     }
 
     /// The field shapes per op that decoding enforces, for headers built in code:

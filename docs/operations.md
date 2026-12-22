@@ -347,6 +347,7 @@ sameroot owner create-db ideas --access namespace-per-writer --price 20 --price-
   work. On one core of an arm64 server, 20 bits took 0.2 s and 22 bits 0.8 s (mean of 10
   records; `cargo run --release -p sameroot-core --example work_speed` measures yours).
 - `--price-above BYTES:BITS` is the price of a record with a value larger than `BYTES`.
+- A void of a certificate that does not come from the owner costs the price too.
 - Every node checks the work of every record, from the record alone. A record without the
   work is refused everywhere.
 - The node does the work for its own writes, so a `put` takes longer. It refuses a price
@@ -395,7 +396,8 @@ bits:
   "validity": {"or": [
     {"==": [{"var": "chainRoot"}, {"var": "owner"}]},
     {">=": [{"var": "work"}, 22]}
-  ]}
+  ]},
+  "voidWork": 22
 }
 ```
 
@@ -403,10 +405,13 @@ bits:
   ([design 0003](design/0003-ledger.md), section 5.2, and `work` in
   [design 0004](design/0004-authority-and-succession.md), section 6). `{"bytes": "<hex>"}`
   is a byte string, for example a key.
+- `"voidWork": 22` in the same object sets the price of the voids of strangers. Without
+  it, anyone with the database id can add voids free. They change nothing in the state of
+  the owner, but they stay in the ledger.
 - An error in a program refuses the record, so a program that is wrong locks writers out.
   Test it with a throwaway database.
-- The owner must be able to write free, or a succession would fail. `create-db` refuses
-  other rules.
+- `create-db` refuses rules that ask the owner for work, because a succession would fail.
+  Rules may keep the owner out of their own subspace, as `shared-writers` does.
 
 ## Agents with their own keys
 
