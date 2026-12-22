@@ -230,6 +230,25 @@ fn ids(bytes: &[u8]) -> Vec<Digest> {
         .collect()
 }
 
+/// How `certs` shows the state of a certificate: voided (itself, or through one above it
+/// in its chain), expired, or the days left.
+fn certificate_state(
+    voided: bool,
+    voided_through: Option<&str>,
+    not_after: u64,
+    now: u64,
+) -> String {
+    if voided {
+        "voided".to_owned()
+    } else if let Some(ancestor) = voided_through {
+        format!("voided through {}", short(ancestor, 8))
+    } else if not_after <= now {
+        "expired".to_owned()
+    } else {
+        format!("{} days left", (not_after - now) / (24 * 3600 * 1000))
+    }
+}
+
 fn hostname() -> Option<String> {
     std::fs::read_to_string("/etc/hostname")
         .ok()
@@ -801,7 +820,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 if r.flag("forThisNode") == Some(true) {
                     " — this node now writes under it"
                 } else {
-                    ""
+                    " — it is for another device, so this node still has no new right to \
+                     write. Run `cert add` on the machine whose `device` line in `sameroot \
+                     status` is the key that the owner delegated"
                 }
             );
         }
@@ -820,11 +841,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     c.text("parent")
                         .map(|p| format!(" · under {}", short(p, 8)))
                         .unwrap_or_default(),
-                    if not_after <= now {
-                        "expired".to_owned()
-                    } else {
-                        format!("{} days left", (not_after - now) / (24 * 3600 * 1000))
-                    }
+                    certificate_state(
+                        c.flag("voided") == Some(true),
+                        c.text("voidedThrough"),
+                        not_after,
+                        now
+                    )
                 );
             }
         }
@@ -1076,6 +1098,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 );
             }
             println!("successor {}", child.to_hex());
+            println!(
+                "before you publish: bring every device online and make sure that `sameroot \
+                 status` shows the same root on all of them. A write that a device made offline \
+                 and did not send yet is not carried, and `sameroot late` does not list it on \
+                 that device"
+            );
             if !yes {
                 println!("(plan only: add --yes to publish it)");
                 return Ok(());
@@ -1404,6 +1432,18 @@ mod tests {
         assert!(access_program("anyone", &[], false).is_err());
         assert!(parse_writers("zz").is_err());
         assert_eq!(parse_writers(&"ab".repeat(32)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_certificate_shows_if_it_is_voided_expired_or_valid() {
+        let day = 24 * 3600 * 1000;
+        assert_eq!(certificate_state(true, None, 9 * day, day), "voided");
+        assert_eq!(
+            certificate_state(false, Some("a9f5659ebb00aeb9"), 9 * day, day),
+            "voided through a9f5659e"
+        );
+        assert_eq!(certificate_state(false, None, day, day), "expired");
+        assert_eq!(certificate_state(false, None, 9 * day, day), "8 days left");
     }
 
     #[test]

@@ -12,11 +12,15 @@ agents: Claude Code, Codex and Antigravity on different machines read and write 
 memory, encrypted with the owner's key. The name says the idea: nodes with the same
 root hold the same memory.
 
-> **Experimental.** A working prototype that runs every day on the author's machines
-> in different networks, also through a relay where a network allows only TCP 443. It
-> has had no independent security review. The format isn't frozen: an
-> upgrade may need new databases. Anyone who knows a database's id can read its
-> metadata; see the [threat model](docs/threat-model.md).
+> **Experimental: try it, break it, and [tell us](https://github.com/askarzh/sameroot/issues)
+> what fails.** A working prototype. The author's agents (Claude Code, Codex,
+> Antigravity) use it for the notes of real projects. An earlier trial also ran through a
+> relay from a network that allows only TCP 443. It has had no independent security
+> review. The format isn't frozen: an upgrade may need new databases. Anyone who knows a
+> database's id can read its metadata; see the [threat model](docs/threat-model.md).
+>
+> The code is written largely with AI coding agents. The author decides the concept and
+> the design, and other models review it.
 
 ![Three live nodes, one fingerprint: a node offline and catching up, agents with keys of their own, a leaked key revoked, and a succession](docs/media/ledger-demo.gif)
 
@@ -29,6 +33,126 @@ each card is its node's fingerprint, so the same colour means the same records.
    earlier note comes back.
 5. The owner starts a successor that carries the state and renews every device's
    certificate. The nodes follow on their own, and the old database shrinks to a stub.
+
+## Quick start: one machine, one agent
+
+1. **Install the binaries and start the node.** Set `VERSION` to the tag of the
+   [latest release](https://github.com/askarzh/sameroot/releases), and `TARGET` to your
+   platform: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or
+   `aarch64-apple-darwin` (macOS on Apple Silicon). If `shasum` is missing, use
+   `sha256sum`.
+
+   ```bash
+   VERSION=v0.2.4
+   TARGET=x86_64-unknown-linux-gnu
+   ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
+   curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE
+   curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE.sha256
+   shasum -a 256 -c $ARCHIVE.sha256
+   tar -xzf $ARCHIVE
+   mkdir -p ~/.local/bin
+   cp sameroot-$VERSION-$TARGET/sameroot sameroot-$VERSION-$TARGET/samerootd \
+      sameroot-$VERSION-$TARGET/sameroot-mcp ~/.local/bin/
+   export PATH="$HOME/.local/bin:$PATH"
+
+   samerootd 2>>/tmp/samerootd.log &
+   until sameroot status >/dev/null 2>&1; do sleep 1; done
+   ```
+
+   The log of the node goes to `/tmp/samerootd.log`.
+
+   Or build them from source (Rust 1.91 or later):
+   `cargo build --release -p samerootd -p sameroot -p sameroot-mcp`, then
+   `export PATH="$PWD/target/release:$PATH"`.
+
+2. **Create the memory:** the owner key, the database and the memory key.
+
+   ```bash
+   sameroot owner init
+   sameroot owner create-db memory --access owner-only
+   sameroot-mcp keygen
+   ```
+
+   The line `database <db>` gives the full database id for the next step. Keep a backup of
+   both keys, `~/.sameroot-owner/owner.key` and `~/.sameroot/memory.key`. Nobody can
+   recover them for you.
+
+3. **Register it in your agent.** For Claude Code:
+
+   ```bash
+   claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
+     -- "$(command -v sameroot-mcp)"
+   ```
+
+   [docs/mcp.md](docs/mcp.md#registering) shows Codex and Antigravity.
+
+4. **Tell the agent to use the memory.** Copy the block in
+   [docs/agent-instructions.md](docs/agent-instructions.md#the-block) into
+   `~/.claude/CLAUDE.md`. Do not skip this step: without the block, an agent stores
+   notes but often does not look for them.
+
+5. **Try it.** In a new session, say: "Remember for all my projects: the staging
+   database is on port 5433." Start another session and ask: "Which port has the staging
+   database?"
+
+`sameroot status` shows the node, the database and its fingerprint. The node must run
+while the agent works; [docs/operations.md](docs/operations.md) shows it as a service.
+
+## Two machines
+
+Machine A is the one of the quick start. On machine B, do step 1 (install and start).
+Then:
+
+1. On A, print an invite: `sameroot invite`.
+2. On B, join with the whole invite that A printed:
+
+   ```bash
+   sameroot join 'sameroot:join?v=1&db=…&id=…'
+   until sameroot status | grep -q '^database '; do sleep 1; done
+   sameroot status
+   ```
+
+   `status` shows the same root as on A. The line `device <key>` gives the device key of
+   B.
+
+3. On A, give B the right to write, and copy the memory key. Do not run `keygen` on B:
+   a second key splits the memory.
+
+   ```bash
+   sameroot owner delegate <db> <device key of B> --name b
+   scp -p ~/.sameroot/memory.key B:.sameroot/memory.key
+   ```
+
+4. On B, install the certificate that `delegate` printed, and compare the memory key:
+
+   ```bash
+   sameroot cert add <certificate>
+   sameroot-mcp key-id
+   ```
+
+   The answer of `cert add` says "this node now writes under it". `key-id` gives the same
+   id as on A.
+
+5. On B, do steps 3 and 4 of the quick start, with an agent name for that machine, for
+   example `SAMEROOT_AGENT=claude-b`.
+
+If B cannot see the notes of A, call `memory_status` on B (after v0.2.4). Its `warnings`
+name a missing certificate or a different memory key, and the repair.
+
+A third machine joins with an invite from A or B. The nodes then tell each other their
+peers, so each machine syncs with each other one, also while A is offline.
+
+With `SAMEROOT_AGENT` each agent signs with a key of its own, so you can revoke one
+leaked key without the others. This does not stop an agent on your machine: the node
+gives it a new key at its next write. To stop an agent, remove its MCP registration.
+
+[docs/operations.md](docs/operations.md) covers the rest:
+- running more devices;
+- revoking a lost device or a leaked agent key;
+- moving to a successor database and collecting the old one;
+- relays and services.
+
+`scripts/milestone-local.sh` runs a two-node scenario on one machine from source.
 
 ## How it works
 
@@ -62,11 +186,51 @@ the application, so the agent memory encrypts its values and hides its key names
   is a central remote.
 - **Syncthing** copies files, with no rules about who may write what.
 - **A CRDT** is the closest relative: the ledger is a grow-only set that converges on
-  its own. Sameroot adds three things on top:
+  its own. Sameroot combines it with:
   - a signature on every record;
   - rules for writing that every replica enforces;
   - a fingerprint that proves two replicas hold the same set, with short proofs that
-    a record is in it or absent from it.
+    a record is in it.
+
+### Compared with iroh-docs and HiveMind
+
+Two projects are near to this one. The comparison uses their public documentation and
+source of December 2026. If a line is wrong, please open an issue.
+
+**[iroh-docs](https://github.com/n0-computer/iroh-docs)** is the nearest relative of the
+database. It is a Rust library for key-value documents. It also signs each entry, syncs
+by comparing fingerprints, and uses iroh and iroh-blobs.
+
+| | iroh-docs | Sameroot |
+|---|---|---|
+| Who may write | Whoever holds the secret key of the document | A rule program in the genesis decides. The owner certifies each device, and one key can be revoked |
+| What is kept | The newest entry of each author and key. A newer entry removes the older ones of the same author under its key prefix | Every signed record. A revocation can bring back the value from before a leak |
+| How two copies compare | Fingerprints of ranges, exchanged in a sync session | One Merkle root for the whole set, and a proof for one record that another process can check |
+| Form | A library to build on, by the authors of iroh | A node, a command-line tool and an MCP server; much younger |
+| Growth | Replaced entries go away | The ledger grows until the owner starts a successor |
+
+[Willow](https://willowprotocol.org), a specification with the same roots, has finer
+capabilities, for reading too, and newer entries replace older ones.
+
+**[HiveMind](https://github.com/projectmentor/hive-mind)** is the nearest relative of the
+agent memory. It also gives agents on several machines one signed, append-only memory
+with no central server, works offline, and has an MCP server.
+
+| | HiveMind | Sameroot |
+|---|---|---|
+| Network | Tailscale, a private network between the devices | Direct connections over the internet, or a relay that forwards encrypted traffic. No VPN |
+| Who signs | Each device | Each device, and each agent with a key of its own |
+| Who may read | Devices on your Tailscale network. With `hv sync auth enforce` (not the default), only devices that the owner admitted | Anyone who knows the database id gets the records. The memory encrypts its values and hides its key names |
+| Encryption of the memory | Described for secrets (capsules) | Every value, with the owner's memory key |
+| What decides a value | Confidence from independent agreement, and the reader sees disagreement | The rule of the database, for example the newest write |
+| Finding a note | Full-text search | By key and by prefix. No search yet |
+| Setup | An install script and a one-line invite | More steps by hand |
+| Losing the owner key | Backup or escrow in the hive. If the owner turned elections on before, admitted devices can elect a new owner | Your own backup only. No recovery yet |
+| License | AGPL-3.0 | MIT |
+
+HiveMind is the better choice for a memory with search and trust scores between your own
+devices on Tailscale. Sameroot is a database with rules that each database chooses; the
+agent memory is its first application.
 
 ## What it is not
 
@@ -80,71 +244,16 @@ the application, so the agent memory encrypts its values and hides its key names
 - **Revoking a key stops its writes from counting.** It doesn't take back what the
   holder could already read. A leaked memory key means re-encrypting under a new one,
   and key rotation at succession isn't built yet.
+- **A shared text is not a safe text.** Agents follow what they read. An agent that was
+  tricked by a web page (prompt injection) can write a record, and the other agents then
+  read it. Signatures show who wrote it, not that it is harmless
+  ([threat model](docs/threat-model.md#text-that-agents-read)).
 - **A prototype:**
   - one implementation;
   - a specification still in outline;
   - a format that may change before it's frozen;
   - release binaries for Linux (x86-64, arm64) and macOS (Apple Silicon), or a build
     from source; tested on Linux (x86-64 and arm64) and macOS.
-
-## Try it
-
-Prebuilt binaries for Linux (x86-64, arm64) and macOS (Apple Silicon) are on the
-[releases page](https://github.com/askarzh/sameroot/releases); the
-[demonstrations](#demonstrations) below use them. Or build from source (Rust 1.91 or
-later):
-
-```bash
-cargo build --release -p samerootd -p sameroot -p sameroot-mcp
-target/release/samerootd &                       # machine A: the node (state in ~/.sameroot)
-until target/release/sameroot status >/dev/null 2>&1; do sleep 1; done
-target/release/sameroot owner init               # the owner key, kept outside the node
-target/release/sameroot owner create-db notes    # prints the database id; this node may write in it
-target/release/sameroot put notes/hello "hi"
-target/release/sameroot invite                   # → sameroot:join?v=1&db=…&id=…
-```
-
-```bash
-target/release/samerootd &                       # machine B
-until target/release/sameroot status >/dev/null 2>&1; do sleep 1; done
-target/release/sameroot join 'sameroot:join?v=1&db=…&id=…'   # the whole invite that A printed
-until target/release/sameroot status | grep -q '^database '; do sleep 1; done
-target/release/sameroot list --all               # A's note, signed by A's device
-target/release/sameroot status                   # the same fingerprint as on A, and B's device key
-```
-
-B can read now. A plain `list` shows only what B may write, which is nothing yet. To
-let B write in the same memory as A, the owner delegates B's device:
-
-```bash
-target/release/sameroot owner delegate <database id> <B's device key> --name b   # on A: prints a certificate
-target/release/sameroot cert add <certificate>                                   # on B
-```
-
-A third machine joins with an invite from A or B. The nodes then tell each other their
-peers, so each machine syncs with each other one, also while A is offline.
-
-`scripts/milestone-local.sh` runs a two-node scenario on one machine.
-
-**Shared memory for your agents:**
-
-```bash
-target/release/sameroot-mcp keygen               # on A: the memory key, in ~/.sameroot/memory.key
-scp ~/.sameroot/memory.key B:.sameroot/          # the same key on each machine of the memory
-claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
-  -- $PWD/target/release/sameroot-mcp
-```
-
-Codex and Antigravity are registered the same way; see [docs/mcp.md](docs/mcp.md).
-With `SAMEROOT_AGENT` each agent signs with a key of its own, so one agent can be
-revoked without the others. To tell the agents how to use the memory, copy the block in
-[docs/agent-instructions.md](docs/agent-instructions.md) into their instruction files.
-
-[docs/operations.md](docs/operations.md) covers the rest:
-- running more devices;
-- revoking a lost device or a leaked agent key;
-- moving to a successor database and collecting the old one;
-- relays and services.
 
 ## Demonstrations
 
@@ -157,27 +266,13 @@ through n0's public relays.
 - Use the same release on every machine.
 - Use v0.2.1 or later: it has `sameroot offline` (demonstration 2) and public
   discovery.
+- The commands have comments (`# …`). If you paste them into zsh, the default shell of
+  macOS, run `setopt interactivecomments` first.
 - The agent steps use Claude Code. Any MCP client works; [docs/mcp.md](docs/mcp.md)
   shows Codex and Antigravity.
 
-**On each machine, install the binaries and start the node:**
-
-```bash
-VERSION=v0.2.4                     # the tag of the latest release
-TARGET=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
-ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
-curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE
-curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE.sha256
-shasum -a 256 -c $ARCHIVE.sha256   # or: sha256sum -c $ARCHIVE.sha256
-tar -xzf $ARCHIVE
-mkdir -p ~/.local/bin
-cp sameroot-$VERSION-$TARGET/sameroot sameroot-$VERSION-$TARGET/samerootd \
-   sameroot-$VERSION-$TARGET/sameroot-mcp ~/.local/bin/
-export PATH="$HOME/.local/bin:$PATH"
-
-samerootd 2>>/tmp/samerootd.log &  # the node; its log goes to /tmp/samerootd.log
-until sameroot status >/dev/null 2>&1; do sleep 1; done
-```
+On each machine, install the binaries and start the node: step 1 of the
+[quick start](#quick-start-one-machine-one-agent).
 
 ### 1. Agents on three machines share one memory, with no centre
 
@@ -185,7 +280,7 @@ until sameroot status >/dev/null 2>&1; do sleep 1; done
 
    ```bash
    sameroot owner init
-   sameroot owner create-db demo   # the line "database <db>" gives the full id
+   sameroot owner create-db demo --access owner-only   # "database <db>" gives the full id
    sameroot invite                 # sameroot:join?v=1&db=…&id=…: give it to B and C
    sameroot-mcp keygen             # the memory key, in ~/.sameroot/memory.key
    ```
@@ -359,8 +454,8 @@ else.
   - per-agent keys;
   - revocation that keeps what a node saw before a leak and drops what came after;
   - a proof-of-work field for open-write databases;
-  - a reference index in the root, so the absence of a revocation or a negation can be
-    proven;
+  - a reference index that the ledger root commits to, so that a later version can prove
+    the absence of a revocation or a negation without a change of the format;
   - succession: rewrite mode, with nodes following on their own, a late-write inbox,
     and collection down to a stub.
 - **Replication** over iroh:
@@ -384,6 +479,10 @@ else.
 Not yet:
 - incremental state: the first read after a write recomputes the state;
 - signed snapshots, light-client proof APIs;
+- proofs that no revocation or negation of a record exists;
+- a repair of late writes at succession: a write that a device made offline before the
+  cut, and did not send, is not carried ([operations](docs/operations.md#succession-starting-over-without-the-history)).
+  Bring every device online first;
 - key rotation at succession, and carrying subspaces other than the owner's;
 - proof of work in the node's own writes;
 - a void of a key that has no certificate from the command line: an agent's key in the
@@ -391,11 +490,6 @@ Not yet:
 - a frozen specification.
 
 [Measurements](docs/bench/2026-11-11.md) show where the time goes.
-
-**Agents playing a game through shared memory:** Claude Code (behind NAT) plays X,
-Codex (cloud) plays O, Antigravity (cloud) referees. The fourth pane is the board as
-the ledger sees it. [GIF](docs/media/agents-tictactoe.gif) ·
-[MP4](docs/media/agents-tictactoe.mp4), 2 min 17 s.
 
 ## Documentation
 

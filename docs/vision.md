@@ -54,9 +54,10 @@ replaying a history.
    is why Pollard was chosen originally. A light participant keeps only a root it
    trusts (one it computed, or one signed by someone it trusts) and checks records
    against it with short proofs. A proof shows that a record is in that snapshot.
-   Since design 0004, the root also commits to an index of references, so a proof
-   can show that no negation or revocation of a record is in that snapshot. It still
-   can't show that no newer one exists elsewhere.
+   Since design 0004, the ledger root also commits to an index of references, so the
+   format allows a proof that no negation or revocation of a record is in that
+   snapshot (no tool makes this proof yet). Such a proof can't show that no newer one
+   exists elsewhere.
 8. **An open platform; privacy is the application's.** Content is addressed by its
    hash and can be fetched by anyone from any node that has it, as in IPFS; the
    platform doesn't hide anything, because nodes aren't trusted to. Confidentiality

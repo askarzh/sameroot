@@ -215,6 +215,24 @@ fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
     Ok(seed)
 }
 
+/// The nearest voided certificate above `cert` in its chain, if there is one: the void
+/// covers each entry whose chain contains it.
+fn voided_ancestor(
+    cert: &SignedCert,
+    certs: &[SignedCert],
+    void_targets: &[VoidTarget],
+) -> Option<Digest> {
+    let mut parent = cert.cert.parent;
+    for _ in 0..certs.len() {
+        let id = parent?;
+        if void_targets.contains(&VoidTarget::Cert(id)) {
+            return Some(id);
+        }
+        parent = certs.iter().find(|c| c.id() == id)?.cert.parent;
+    }
+    None
+}
+
 /// Replaces the key at `path` with a new one, created as [`load_or_create_key`] does.
 /// The new key is complete on disk before it takes the place of the old one.
 fn replace_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
@@ -2766,6 +2784,7 @@ impl Node {
             "certs" => {
                 let db = self.resolve_db(&req)?;
                 let certs = self.store().certs(&db).map_err(|e| e.to_string())?;
+                let void_targets = self.store().void_targets(&db).map_err(|e| e.to_string())?;
                 let list = certs
                     .iter()
                     .map(|c| {
@@ -2775,7 +2794,16 @@ impl Node {
                             .insert("subject", Value::Text(c.cert.subject.to_hex()))
                             .insert_opt("parent", c.cert.parent.map(|p| Value::Text(p.to_hex())))
                             .insert_opt("name", c.cert.name.clone().map(Value::Text))
-                            .insert("notAfter", Value::Uint(c.cert.not_after));
+                            .insert("notAfter", Value::Uint(c.cert.not_after))
+                            .insert(
+                                "voided",
+                                Value::Bool(void_targets.contains(&VoidTarget::Cert(c.id()))),
+                            )
+                            .insert_opt(
+                                "voidedThrough",
+                                voided_ancestor(c, &certs, &void_targets)
+                                    .map(|id| Value::Text(id.to_hex())),
+                            );
                         Value::Map(m)
                     })
                     .collect();

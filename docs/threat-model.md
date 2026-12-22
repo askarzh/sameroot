@@ -21,9 +21,22 @@ visible**: who wrote, when, how much, and which certificates exist.
 | **A relay** | See that two endpoints talk, when, and how much; drop or delay traffic | Read or change it: iroh traffic is end-to-end encrypted (QUIC) |
 | **A malicious peer** | Withhold records, so you see an older state until an honest peer delivers them; send invalid records, which every node rejects; send forged tree nodes, which aren't walked; load a node within its limits (sessions, timeouts, outbox, fetches) | Make an invalid record count; make a node want records outside the root it announced |
 | **A stranger in an open-write database** (rules that let any key write its own subspace) | Write in their own subspace, which is listed apart by default | Write in someone else's subspace |
-| **A writer without the memory key** (any key that the rules let write a path, for example in the shared subspace of `public-shared`) | Write a plain value, which an agent reads with `encrypted: false` ([mcp.md](mcp.md)) | Write a value that opens as sealed, or under a hidden name of another writer |
+| **A writer without the memory key** (any key that the rules let write a path, for example in the shared subspace of `public-shared`) | Write a plain value, which an agent reads with `encrypted: false` ([mcp.md](mcp.md)). Under `public-shared` and `shared-writers`, also write at the path of another writer: a plain value, or an old sealed value of that path again, which opens and shows the old text. `signedByWriter: false` is the sign of both | Read a sealed value; seal a new value. Under `namespace-per-writer`, write at the path of another writer. In the owner's subspace, write at all without a certificate |
 | **A delegated device or agent** | Write within its certificate's rights until it expires or is voided; read whatever its memory key opens | Write outside its rights; void certificates above it |
 | **Whoever holds the owner key** | Everything: delegate, void any certificate, start a successor | Change what other nodes already hold |
+
+## Text that agents read
+
+A memory is text that other agents follow. Encryption and signatures do not make that text
+safe:
+
+- **Prompt injection.** An agent that reads repositories, web pages or mail can be made to
+  write a key. All agents that read the key then get that text, on every machine.
+- **Other writers.** In a database that others may write, a record can be an attack in
+  words. Its signature shows who wrote it, not that it is true or harmless.
+
+[agent-instructions.md](agent-instructions.md#security) shows how to make this risk
+smaller. No setting removes it.
 
 ## Keys
 
@@ -32,7 +45,9 @@ visible**: who wrote, when, how much, and which certificates exist.
   the next owner (`nextOwner`), publish a successor. There is no recovery from a lost
   owner key yet.
 - **Device and agent keys** sign writes. A leaked one is voided with `sameroot void
-  <cert> --keep-before <time>`. The node that writes the void fixes the list of entries
+  <cert> --keep-before <time>`. A void stops the key,
+  not the agent: the node gives an agent that still runs a new key at its next write. The
+  node that writes the void fixes the list of entries
   that keep counting: those it saw before that time, by its own clock, which the thief
   doesn't control. The list travels inside the signed void, so every replica applies
   the same list, whatever its own clock says, and the later entries stop counting on
