@@ -32,7 +32,10 @@
 //!    admitted from another peer) to its sessions at once, as an unrequested
 //!    `records` frame. That is half a round trip instead of a walk; the walk remains
 //!    the way to catch up on everything else.
-//! 7. **Peers:** to a peer whose `hello` had `px`, a session sends the other holders
+//! 7. **Memory:** a frame is received only when [`RECEIVE_MEMORY`], which all sessions
+//!    of the process share, has room for its decoded form. A frame or a signed object
+//!    whose decoded form is too large ends the session before it is decoded.
+//! 8. **Peers:** to a peer whose `hello` had `px`, a session sends the other holders
 //!    that its node offers, as `peers {list: [{id, me}]}`: at most
 //!    [`MAX_OFFERED_PEERS`] items, only when the list changed, and at most once per
 //!    [`PEERS_INTERVAL`]. A peer without `px` (version 0.1.1, or the exchange off)
@@ -49,7 +52,7 @@ use sameroot_core::ledger::{Kind, MAX_DEPTH, Node, Slot};
 use sameroot_core::{Digest, Op, Reject, SignedCert, SignedForward, SignedGenesis, now_ms};
 use sameroot_store::{Outcome, Record, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 
 /// Protocol version (3: the ledger trie; 4: values beyond inline ones leave the
 /// protocol for the blob store; 5: design 0004 records: voids with keep lists, key
@@ -57,6 +60,20 @@ use tokio::sync::mpsc;
 pub const PROTOCOL_VERSION: u64 = 5;
 /// Largest frame accepted.
 pub const MAX_FRAME: usize = 16 << 20;
+/// A frame up to this size needs no share of [`RECEIVE_MEMORY`], so peers that hold
+/// all of it can't stop small writes.
+pub const SMALL_FRAME: usize = 16 << 10;
+/// Most memory that one received frame may need once decoded.
+pub const MAX_DECODED_FRAME: usize = 64 << 20;
+/// Most memory that one signed object inside a frame may need once decoded.
+pub const MAX_DECODED_OBJECT: usize = 32 << 20;
+/// Most memory for the frames above [`SMALL_FRAME`] of all sessions of this process.
+pub const RECEIVE_MEMORY: usize = 256 << 20;
+/// The time to receive the rest of a frame: this, and a second for each
+/// [`FRAME_BYTES_PER_SECOND`] of its length.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// See [`FRAME_TIMEOUT`].
+pub const FRAME_BYTES_PER_SECOND: usize = 64 << 10;
 /// Paths per `getNodes` request.
 pub const NODES_PER_REQUEST: usize = 64;
 /// Ids per `want` request.
@@ -382,16 +399,69 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Value> {
+/// The share of [`RECEIVE_MEMORY`] that is free.
+static FREE_RECEIVE_MEMORY: Semaphore = Semaphore::const_new(RECEIVE_MEMORY);
+
+/// A received frame, with its share of the receive memory until it is dropped.
+#[derive(Debug)]
+struct Frame {
+    value: Value,
+    _reserved: Option<SemaphorePermit<'static>>,
+}
+
+/// The most memory a frame of `len` bytes may need once decoded. Honest frames stay
+/// below it: their densest content, small records, needs about 6 times its size.
+fn decoded_frame_limit(len: usize) -> usize {
+    ((128 << 10) + 8 * len).min(MAX_DECODED_FRAME)
+}
+
+/// Refuses bytes that would need more than `limit` bytes of memory once decoded.
+/// Every decoder of bytes from a peer runs behind this check.
+fn check_decoded_size(bytes: &[u8], limit: usize) -> Result<usize> {
+    let size = cbor::decoded_size(bytes).map_err(|e| Error::Protocol(format!("cbor: {e}")))?;
+    if size > limit {
+        return Err(protocol("the decoded form needs too much memory"));
+    }
+    Ok(size)
+}
+
+/// A signed object inside a frame, once it is safe to decode.
+fn object(bytes: &[u8]) -> Result<&[u8]> {
+    check_decoded_size(bytes, MAX_DECODED_OBJECT)?;
+    Ok(bytes)
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, free: &'static Semaphore) -> Result<Frame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_FRAME {
         return Err(protocol("frame too large"));
     }
+    let limit = decoded_frame_limit(len);
+    // The bytes, their re-encoding in the decoder, and the decoded form. Reserved in
+    // one step: a session that waited for more while it holds a part could block all.
+    let mut reserved = if len > SMALL_FRAME {
+        let most = (2 * len + limit) as u32;
+        Some(free.acquire_many(most).await.expect("never closed"))
+    } else {
+        None
+    };
+    let time = FRAME_TIMEOUT + Duration::from_secs((len / FRAME_BYTES_PER_SECOND) as u64);
     let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    cbor::decode(&buf).map_err(|e| Error::Protocol(format!("frame: {e}")))
+    tokio::time::timeout(time, r.read_exact(&mut buf))
+        .await
+        .map_err(|_| protocol("frame not finished in time"))??;
+    let size = check_decoded_size(&buf, limit)?;
+    let value = cbor::decode(&buf).map_err(|e| Error::Protocol(format!("frame: {e}")))?;
+    drop(buf);
+    if let Some(reserved) = &mut reserved {
+        drop(reserved.split(reserved.num_permits().saturating_sub(size)));
+    }
+    Ok(Frame {
+        value,
+        _reserved: reserved,
+    })
 }
 
 fn msg(t: &str) -> Map {
@@ -538,17 +608,17 @@ impl State {
         forwards: &[Value],
         have_genesis: bool,
         events: &mpsc::UnboundedSender<Event>,
-        in_rx: &mut mpsc::Receiver<Result<Value>>,
+        in_rx: &mut mpsc::Receiver<Result<Frame>>,
     ) -> Result<()> {
         if !have_genesis {
             let f = tokio::time::timeout(GENESIS_TIMEOUT, in_rx.recv())
                 .await
                 .map_err(|_| protocol("no genesis in time"))?
                 .ok_or_else(|| protocol("closed before the genesis"))??;
-            let Value::Map(m) = f else {
+            let Value::Map(m) = f.value else {
                 return Err(protocol("frame is not a map"));
             };
-            let g = SignedGenesis::decode(bytes(&m, "g")?)
+            let g = SignedGenesis::decode(object(bytes(&m, "g")?)?)
                 .map_err(|e| Error::Protocol(format!("genesis: {e}")))?;
             if g.id() != self.db {
                 return Err(protocol("genesis of another database"));
@@ -560,8 +630,8 @@ impl State {
             let Value::Bytes(b) = f else {
                 return Err(protocol("forward"));
             };
-            let f =
-                SignedForward::decode(b).map_err(|e| Error::Protocol(format!("forward: {e}")))?;
+            let f = SignedForward::decode(object(b)?)
+                .map_err(|e| Error::Protocol(format!("forward: {e}")))?;
             if f.forward.db != self.db {
                 return Err(protocol("forward of another database"));
             }
@@ -678,8 +748,8 @@ impl State {
             let Some(Value::Bytes(nb)) = m.get("n") else {
                 continue;
             }; // no node there
-            let node =
-                Node::decode_at(nb, &path).map_err(|e| Error::Protocol(format!("node: {e}")))?;
+            let node = Node::decode_at(object(nb)?, &path)
+                .map_err(|e| Error::Protocol(format!("node: {e}")))?;
             // A node that doesn't hash to what its parent (or the root) promised: the
             // peer's tree moved since, or the peer is lying. Not walked; a few such
             // nodes end the pull, and the next root starts a fresh one.
@@ -821,14 +891,14 @@ impl State {
                 return Err(protocol("record"));
             };
             let kind = Kind::from_code(uint(m, "k")?).ok_or_else(|| protocol("record kind"))?;
-            let record = Record::decode(kind, bytes(m, "r")?)
+            let record = Record::decode(kind, object(bytes(m, "r")?)?)
                 .map_err(|e| Error::Protocol(format!("record: {e}")))?;
             let id = record.id();
             self.wanted.remove(&id);
             let certs: Vec<SignedCert> = array(m, "c")?
                 .iter()
                 .filter_map(|c| match c {
-                    Value::Bytes(b) => SignedCert::decode(b).ok(),
+                    Value::Bytes(b) => SignedCert::decode(object(b).ok()?).ok(),
                     _ => None,
                 })
                 .take(sameroot_core::cert::MAX_CHAIN)
@@ -1001,10 +1071,10 @@ where
     });
     // Frames are read by a task of their own: a read is never cancelled midway, so
     // timers and resyncs can't desynchronise the stream.
-    let (in_tx, mut in_rx) = mpsc::channel::<Result<Value>>(16);
+    let (in_tx, mut in_rx) = mpsc::channel::<Result<Frame>>(1);
     let reader_task = tokio::spawn(async move {
         loop {
-            let frame = read_frame(&mut reader).await;
+            let frame = read_frame(&mut reader, &FREE_RECEIVE_MEMORY).await;
             let end = frame.is_err();
             if in_tx.send(frame).await.is_err() || end {
                 break;
@@ -1052,7 +1122,7 @@ async fn session<V: Values>(
     db: Digest,
     events: &mpsc::UnboundedSender<Event>,
     outbox: &Outbox,
-    in_rx: &mut mpsc::Receiver<Result<Value>>,
+    in_rx: &mut mpsc::Receiver<Result<Frame>>,
     control_rx: &mut mpsc::UnboundedReceiver<Control>,
     exchange: &Exchange,
     peer_said: &PeerSaid<'_>,
@@ -1103,7 +1173,7 @@ async fn session<V: Values>(
         .await
         .map_err(|_| protocol("no hello in time"))?
         .ok_or_else(|| protocol("closed before hello"))??;
-    let Value::Map(peer) = first else {
+    let Value::Map(peer) = first.value else {
         return Err(protocol("hello"));
     };
     match get(&peer, "t")? {
@@ -1248,11 +1318,15 @@ async fn session<V: Values>(
                 continue;
             }
         };
-        let Value::Map(m) = (match frame {
-            Ok(v) => v,
+        let Frame {
+            value,
+            _reserved: _held_while_handled,
+        } = match frame {
+            Ok(f) => f,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
-        }) else {
+        };
+        let Value::Map(m) = value else {
             return Err(protocol("frame is not a map"));
         };
         let t = match get(&m, "t")? {
@@ -1261,7 +1335,7 @@ async fn session<V: Values>(
         };
         match t.as_str() {
             "genesis" => {
-                let g = SignedGenesis::decode(bytes(&m, "g")?)
+                let g = SignedGenesis::decode(object(bytes(&m, "g")?)?)
                     .map_err(|e| Error::Protocol(format!("genesis: {e}")))?;
                 if g.id() != db {
                     return Err(protocol("genesis of another database"));
@@ -1356,6 +1430,84 @@ async fn session<V: Values>(
                 }
             }
             other => return Err(Error::Protocol(format!("unknown message {other}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(bytes: usize) -> &'static Semaphore {
+        Box::leak(Box::new(Semaphore::new(bytes)))
+    }
+
+    fn framed(value: &Value) -> Vec<u8> {
+        let bytes = cbor::encode(value);
+        let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+        out.extend(bytes);
+        out
+    }
+
+    #[tokio::test]
+    async fn a_large_frame_keeps_its_share_until_it_is_dropped() {
+        let free = pool(RECEIVE_MEMORY);
+        let len = 1 << 20;
+        let bytes = framed(&Value::Bytes(vec![0; len]));
+        let frame = read_frame(&mut bytes.as_slice(), free).await.unwrap();
+        let held = RECEIVE_MEMORY - free.available_permits();
+        assert!((len..len + 1024).contains(&held), "{held}");
+        drop(frame);
+        assert_eq!(free.available_permits(), RECEIVE_MEMORY);
+    }
+
+    #[tokio::test]
+    async fn a_small_frame_needs_no_share() {
+        let bytes = framed(&Value::Bytes(vec![0; SMALL_FRAME - 16]));
+        read_frame(&mut bytes.as_slice(), pool(0)).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_stops_midway_gives_its_share_back() {
+        let free = pool(RECEIVE_MEMORY);
+        let (mut near, mut far) = tokio::io::duplex(64);
+        far.write_all(&(MAX_FRAME as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let error = read_frame(&mut near, free).await.unwrap_err();
+        assert!(error.to_string().contains("in time"), "{error}");
+        assert_eq!(free.available_permits(), RECEIVE_MEMORY);
+    }
+
+    /// The densest frames an honest peer builds stay far from the limit: voids, the
+    /// smallest records, without a chain.
+    #[test]
+    fn frames_of_the_smallest_records_are_within_the_limit() {
+        let key = sameroot_core::SecretKey::from_seed([1; 32]);
+        let void = sameroot_core::Void {
+            db: Digest::ZERO,
+            target: sameroot_core::VoidTarget::Cert(Digest::ZERO),
+            keep: None,
+            before: None,
+            work: 0,
+            signer: key.public(),
+        }
+        .sign(&key);
+        let record = Record::Void(void).encode();
+        for count in [1, 100, 20_000] {
+            let items = (0..count)
+                .map(|_| {
+                    let mut m = Map::new();
+                    m.insert("k", Value::Uint(1))
+                        .insert("r", Value::Bytes(record.clone()))
+                        .insert("c", Value::Array(Vec::new()));
+                    Value::Map(m)
+                })
+                .collect();
+            let bytes = cbor::encode(&records_frame(items, true));
+            let size = cbor::decoded_size(&bytes).unwrap();
+            let limit = decoded_frame_limit(bytes.len());
+            assert!(size * 5 < limit * 4, "{count}: {size} of {limit}");
         }
     }
 }
