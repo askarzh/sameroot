@@ -43,7 +43,7 @@ each card is its node's fingerprint, so the same colour means the same records.
    `sha256sum`.
 
    ```bash
-   VERSION=v0.2.4
+   VERSION=v0.2.5
    TARGET=x86_64-unknown-linux-gnu
    ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
    curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE
@@ -136,7 +136,7 @@ Then:
 5. On B, do steps 3 and 4 of the quick start, with an agent name for that machine, for
    example `SAMEROOT_AGENT=claude-b`.
 
-If B cannot see the notes of A, call `memory_status` on B (after v0.2.4). Its `warnings`
+If B cannot see the notes of A, call `memory_status` on B (v0.2.5 or later). Its `warnings`
 name a missing certificate or a different memory key, and the repair.
 
 A third machine joins with an invite from A or B. The nodes then tell each other their
