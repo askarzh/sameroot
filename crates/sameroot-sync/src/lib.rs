@@ -75,17 +75,16 @@ pub const ARRIVING_MEMORY: usize = 96 << 20;
 /// Most memory to decode and handle the complete frames above [`SMALL_FRAME`] of all
 /// sessions of this process. A session waits for its share.
 pub const RECEIVE_MEMORY: usize = 256 << 20;
-/// The time to receive the rest of a frame: this, and a second for each
-/// [`FRAME_BYTES_PER_SECOND`] of its length.
-pub const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
-/// See [`FRAME_TIMEOUT`].
-pub const FRAME_BYTES_PER_SECOND: usize = 64 << 10;
+/// How long a session waits for the next bytes of a frame that has started. A slow
+/// link may take any time for a whole frame.
+pub const FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Paths per `getNodes` request.
 pub const NODES_PER_REQUEST: usize = 64;
 /// Ids per `want` request.
 pub const IDS_PER_REQUEST: usize = 1024;
-/// Largest response frame we build; responses are split to stay under it.
-pub const RESPONSE_BUDGET: usize = 8 << 20;
+/// Largest response frame we build; responses are split to stay under it. Records
+/// count when their frame is complete, so a slow link keeps what it got so far.
+pub const RESPONSE_BUDGET: usize = 2 << 20;
 /// Most nodes walked in one pull.
 pub const MAX_NODES_PER_PULL: usize = 1_000_000;
 /// Cap on per-session id sets (negative cache, wanted, queue).
@@ -543,7 +542,16 @@ async fn read_body<R: AsyncRead + Unpin>(
         }
         body.reserve_exact(end - start);
         body.resize(end, 0);
-        r.read_exact(&mut body[start..]).await?;
+        let mut filled = start;
+        while filled < end {
+            let read = tokio::time::timeout(FRAME_STALL_TIMEOUT, r.read(&mut body[filled..]))
+                .await
+                .map_err(|_| protocol("the peer stopped in the middle of a frame"))??;
+            if read == 0 {
+                return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            filled += read;
+        }
     }
     Ok(body)
 }
@@ -555,12 +563,9 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, memory: ReceiveMemory) -> R
     if len > MAX_FRAME {
         return Err(protocol("frame too large"));
     }
-    let time = FRAME_TIMEOUT + Duration::from_secs((len / FRAME_BYTES_PER_SECOND) as u64);
     let arriving = (len > SMALL_FRAME).then(|| memory.arriving.start());
     let receive = async {
-        let body = tokio::time::timeout(time, read_body(r, len, arriving.as_ref()))
-            .await
-            .map_err(|_| protocol("frame not finished in time"))??;
+        let body = read_body(r, len, arriving.as_ref()).await?;
         let size = check_decoded_size(&body, decoded_frame_limit(len))?;
         let reserved = if arriving.is_some() {
             // The bytes, their re-encoding in the decoder, and the decoded form. The
@@ -1610,16 +1615,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_frame_that_stops_midway_ends_in_time() {
+    async fn a_frame_that_stops_midway_ends_the_session() {
         let memory = memory(ARRIVING_MEMORY, RECEIVE_MEMORY);
         let (mut near, mut far) = tokio::io::duplex(64);
         far.write_all(&(MAX_FRAME as u32).to_be_bytes())
             .await
             .unwrap();
         let error = read_frame(&mut near, memory).await.unwrap_err();
-        assert!(error.to_string().contains("in time"), "{error}");
+        assert!(error.to_string().contains("stopped"), "{error}");
         assert_eq!(memory.arriving.lock().bytes, 0);
         assert_eq!(memory.free.available_permits(), RECEIVE_MEMORY);
+    }
+
+    /// A slow link is not a stalled one.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_frame_arrives_as_long_as_bytes_come() {
+        let (mut near, mut far) = tokio::io::duplex(64);
+        let bytes = framed(&Value::Bytes(vec![0; 1 << 20]));
+        let started = tokio::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            for part in bytes.chunks(8 << 10) {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                far.write_all(part).await.unwrap();
+            }
+        });
+        read_frame(&mut near, memory(ARRIVING_MEMORY, RECEIVE_MEMORY))
+            .await
+            .unwrap();
+        assert!(started.elapsed() > Duration::from_secs(1000));
+        sender.await.unwrap();
     }
 
     /// The stalled frame that started first makes room for one that arrives.
