@@ -165,54 +165,65 @@ async fn a_dense_record_inside_a_frame_is_refused_before_it_is_decoded() {
     assert!(error.contains("too much memory"), "{error}");
 }
 
-/// Peers that start large frames and never finish them share one limit, and a peer
-/// with small frames is still served meanwhile.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unfinished_frames_of_many_peers_share_one_limit() {
-    let _turn = ONE_AT_A_TIME.lock().await;
-    let node = node();
-    let body = Arc::new(vec![0u8; MAX_FRAME - MIB]);
-    let growth = Growth::start();
-    let mut stalled = Vec::new();
-    for _ in 0..50 {
-        let (mut far, _session) = connect(&node).await;
-        let body = body.clone();
-        stalled.push(tokio::spawn(async move {
-            let _ = far.write_all(&(MAX_FRAME as u32).to_be_bytes()).await;
-            let _ = far.write_all(&body).await;
-            std::future::pending::<()>().await;
-        }));
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+/// A peer that opens a session, announces the largest frame and sends `body` of it.
+async fn stall(node: &Node, body: Arc<Vec<u8>>) -> JoinHandle<()> {
+    let (mut far, _session) = connect(node).await;
+    tokio::spawn(async move {
+        let _ = far.write_all(&(MAX_FRAME as u32).to_be_bytes()).await;
+        let _ = far.write_all(&body).await;
+        std::future::pending::<()>().await;
+    })
+}
 
-    let (mut far, _session) = connect(&node).await;
+/// Sends a `getRoot` of `size` bytes and waits for its answer.
+async fn is_served(node: &Node, size: usize) {
+    let (mut far, _session) = connect(node).await;
     let mut ask = Map::new();
-    ask.insert("t", Value::Text("getRoot".into()));
-    send_frame(&mut far, &cbor::encode(&Value::Map(ask)))
-        .await
-        .unwrap();
-    let mut roots = 0;
-    while roots < 2 {
-        let read = async {
+    ask.insert("t", Value::Text("getRoot".into()))
+        .insert("padding", Value::Bytes(vec![0; size]));
+    let bytes = cbor::encode(&Value::Map(ask));
+    let exchange = async {
+        send_frame(&mut far, &bytes).await.unwrap();
+        let mut roots = 0;
+        while roots < 2 {
             let mut len = [0u8; 4];
             far.read_exact(&mut len).await.unwrap();
             let mut bytes = vec![0u8; u32::from_be_bytes(len) as usize];
             far.read_exact(&mut bytes).await.unwrap();
-            cbor::decode(&bytes).unwrap()
-        };
-        let answer = tokio::time::timeout(Duration::from_secs(10), read)
-            .await
-            .expect("a peer with small frames is served");
-        let Value::Map(answer) = answer else {
-            panic!("frame is not a map")
-        };
-        if answer.get("t") == Some(&Value::Text("root".into())) {
-            roots += 1;
+            let Value::Map(answer) = cbor::decode(&bytes).unwrap() else {
+                panic!("frame is not a map")
+            };
+            if answer.get("t") == Some(&Value::Text("root".into())) {
+                roots += 1;
+            }
         }
+    };
+    tokio::time::timeout(Duration::from_secs(10), exchange)
+        .await
+        .unwrap_or_else(|_| panic!("a frame of {size} bytes gets no answer"));
+}
+
+/// Peers that start large frames and never finish them neither fill the memory nor
+/// stop the small and large frames of others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unfinished_frames_do_not_stop_other_peers() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let node = node();
+    for sent in [0, MAX_FRAME - MIB] {
+        let body = Arc::new(vec![0u8; sent]);
+        let growth = Growth::start();
+        let mut stalled = Vec::new();
+        for _ in 0..50 {
+            stalled.push(stall(&node, body.clone()).await);
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        is_served(&node, 10).await;
+        is_served(&node, 8 * MIB).await;
+        is_served(&node, 15 * MIB).await;
+        let grown = growth.finish();
+        for task in stalled {
+            task.abort();
+        }
+        assert!(grown < 256 * MIB, "{} MiB", grown / MIB);
     }
-    let grown = growth.finish();
-    for task in stalled {
-        task.abort();
-    }
-    assert!(grown < 256 * MIB, "{} MiB", grown / MIB);
 }
