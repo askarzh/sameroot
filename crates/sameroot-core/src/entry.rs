@@ -289,6 +289,37 @@ impl Header {
         }
     }
 
+    /// Sets `work` so that the entry id has at least `bits` leading zero bits, as
+    /// [`Header::mine`] does, but it encodes the header only once. Returns false when
+    /// `stop` asks to give up; it is asked every few thousand ids.
+    pub fn search_work(&mut self, bits: u32, stop: &dyn Fn() -> bool) -> bool {
+        const IDS_BETWEEN_STOP_CHECKS: u64 = 1 << 14;
+        const EVERY_BYTE_ONE: u64 = 0x0101_0101_0101_0101;
+        if crate::hash::work_bits(&self.id()) >= bits {
+            return true;
+        }
+        self.work = !EVERY_BYTE_ONE;
+        let other_encoding = self.encode();
+        self.work = EVERY_BYTE_ONE;
+        let mut encoding = self.encode();
+        let nonce_start = encoding
+            .iter()
+            .zip(&other_encoding)
+            .position(|(a, b)| a != b)
+            .expect("two nonces have two encodings");
+        for nonce in EVERY_BYTE_ONE.. {
+            encoding[nonce_start..nonce_start + 8].copy_from_slice(&nonce.to_be_bytes());
+            if crate::hash::work_bits(&Digest::derive(context::ENTRY, &encoding)) >= bits {
+                self.work = nonce;
+                return true;
+            }
+            if nonce % IDS_BETWEEN_STOP_CHECKS == 0 && stop() {
+                break;
+            }
+        }
+        false
+    }
+
     /// The field shapes per op that decoding enforces, for headers built in code:
     /// values and `exp` on puts only, `target` on negations only.
     pub fn shape_ok(&self) -> bool {
@@ -392,6 +423,37 @@ mod tests {
             cert: None,
             work: 0,
         }
+    }
+
+    #[test]
+    fn searched_work_reaches_the_bits_and_can_stop() {
+        let mut header = Header {
+            db: Digest([1; 32]),
+            subspace: Subspace::Shared,
+            path: Path::from_strs(["a"]),
+            op: Op::Put,
+            ts: 7,
+            exp: None,
+            value_size: 1,
+            value_hash: Digest([2; 32]),
+            target: None,
+            signer: crate::identity::SecretKey::from_seed([3; 32]).public(),
+            cert: None,
+            work: 0,
+        };
+        assert!(header.search_work(0, &|| true));
+        assert_eq!(header.work, 0, "no work when none is needed");
+        assert!(header.search_work(12, &|| false));
+        assert!(crate::hash::work_bits(&header.id()) >= 12);
+        let decoded = SignedEntry::decode(
+            &header
+                .clone()
+                .sign(&crate::identity::SecretKey::from_seed([3; 32]))
+                .encode(),
+        )
+        .unwrap();
+        assert_eq!(decoded.header, header);
+        assert!(!header.search_work(200, &|| true));
     }
 
     #[test]

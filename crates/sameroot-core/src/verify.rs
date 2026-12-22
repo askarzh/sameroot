@@ -144,6 +144,19 @@ pub fn entry_inputs(genesis: &Genesis, h: &Header, id: &Digest, chain_root: &Pub
     i
 }
 
+/// The fewest leading zero bits of the entry id with which the rules of the database
+/// accept the entry `h`, written under the authority of `chain_root`. None when the rules
+/// refuse it with any work. More work than the result is accepted too, unless a custom
+/// program asks for an exact number.
+pub fn required_work(genesis: &Genesis, h: &Header, chain_root: &PublicKey) -> Option<u32> {
+    let mut inputs = entry_inputs(genesis, h, &h.id(), chain_root);
+    (0..=256).find(|bits| {
+        inputs.insert("work", V::Uint(u64::from(*bits)));
+        logic::run(&genesis.contract.access, &inputs)
+            && logic::run(&genesis.contract.validity, &inputs)
+    })
+}
+
 /// Admission of an entry. `db` must be `genesis.id()`; callers cache it. `lookup`
 /// resolves the certificates of the chain.
 pub fn verify_entry(

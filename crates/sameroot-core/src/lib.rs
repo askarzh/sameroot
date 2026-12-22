@@ -34,7 +34,8 @@ pub use hash::{Digest, work_bits};
 pub use identity::{PublicKey, SecretKey, Signature, VerifyError};
 pub use read_proof::{AskedKey, ReadChecks, ReadProof, ReadVerdict, verify_read};
 pub use verify::{
-    Accepted, Reject, VoidAccepted, verify_entry, verify_forward, verify_value, verify_void,
+    Accepted, Reject, VoidAccepted, required_work, verify_entry, verify_forward, verify_value,
+    verify_void,
 };
 
 /// The format version this crate implements (`v` in every signed object).

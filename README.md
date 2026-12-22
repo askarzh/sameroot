@@ -446,14 +446,16 @@ else.
   bounded, an error denies), and a resolution rule (`lww`, `earliest`,
   `collection`). Deletion and negation are records. The creator chooses them with
   `owner create-db --access … --resolution …`: each key in its own subspace, the owner
-  only, a list of writers, or many writers in the shared subspace, each under its own
-  name ([operations](docs/operations.md#the-rules-of-a-database)).
+  only, a list of writers, many writers in the shared subspace, each under its own
+  name, an open project with maintainers and contributors, or programs of your own
+  ([operations](docs/operations.md#the-rules-of-a-database)).
 - **Signed records:** Ed25519, canonical CBOR, BLAKE3. Delegation certificates
   connect the owner, devices and agents.
 - **Authority and succession** ([design 0004](docs/design/0004-authority-and-succession.md)):
   - per-agent keys;
   - revocation that keeps what a node saw before a leak and drops what came after;
-  - a proof-of-work field for open-write databases;
+  - a price for strangers: the rules can ask for proof of work, and the node does it for
+    its own writes ([operations](docs/operations.md#a-price-for-strangers));
   - a reference index that the ledger root commits to, so that a later version can prove
     the absence of a revocation or a negation without a change of the format;
   - succession: rewrite mode, with nodes following on their own, a late-write inbox,
@@ -484,7 +486,6 @@ Not yet:
   cut, and did not send, is not carried ([operations](docs/operations.md#succession-starting-over-without-the-history)).
   Bring every device online first;
 - key rotation at succession, and carrying subspaces other than the owner's;
-- proof of work in the node's own writes;
 - a void of a key that has no certificate from the command line: an agent's key in the
   shared subspace cannot be revoked with `sameroot void` yet;
 - a frozen specification.

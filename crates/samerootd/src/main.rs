@@ -63,7 +63,7 @@ use sameroot_core::succession;
 use sameroot_core::{
     Area, Cert, Digest, Header, Keep, Op, Path, PublicKey, ReadProof, SecretKey, SignedCert,
     SignedEntry, SignedForward, SignedGenesis, SignedVoid, Subspace, Void, VoidTarget, now_ms,
-    value_hash,
+    required_work, value_hash,
 };
 use sameroot_rpc::{Fields, Invite, JoinInvite, err, ok};
 use sameroot_store::{Outcome, Store};
@@ -119,6 +119,10 @@ const BLOB_GC: Duration = Duration::from_secs(3600);
 /// How long a node waits for a successor to catch up with a peer before following
 /// it anyway.
 const FOLLOW_WAIT: Duration = Duration::from_secs(120);
+
+/// The most work that this node does for one write of its own, in leading zero bits of the
+/// entry id (`SAMEROOT_MAX_WORK` overrides it). Each bit more doubles the time.
+const MAX_WORK: u32 = 26;
 
 /// How long an agent's certificate lasts.
 const AGENT_LIFETIME: u64 = 30 * 24 * 3600 * 1000;
@@ -213,6 +217,44 @@ fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
     f.write_all(&seed)?;
     f.sync_all()?;
     Ok(seed)
+}
+
+fn max_work() -> u32 {
+    std::env::var("SAMEROOT_MAX_WORK")
+        .ok()
+        .and_then(|bits| bits.parse().ok())
+        .unwrap_or(MAX_WORK)
+}
+
+/// Asks the search to stop when the write that waits for it is gone.
+struct StopWhenDropped(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopWhenDropped {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `header` with the work of `needed` leading zero bits, done outside the async
+/// threads. More than `most` bits is an error.
+async fn work_for_write(mut header: Header, needed: u32, most: u32) -> Result<Header, String> {
+    if needed > most {
+        return Err(format!(
+            "the rules of this database ask for {needed} bits of work for this write, and this \
+             node does at most {most}: set SAMEROOT_MAX_WORK={needed} to allow it (each bit \
+             doubles the time)"
+        ));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_when_dropped = StopWhenDropped(stop.clone());
+    tokio::task::spawn_blocking(move || {
+        header
+            .search_work(needed, &|| stop.load(std::sync::atomic::Ordering::Relaxed))
+            .then_some(header)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "the work for this write was stopped".to_owned())
 }
 
 /// The nearest voided certificate above `cert` in its chain, if there is one: the void
@@ -1736,7 +1778,7 @@ impl Node {
             (_, Some(cur)) if cur < horizon => now.max(cur + 1),
             _ => now,
         };
-        let header = Header {
+        let mut header = Header {
             db,
             subspace,
             path,
@@ -1755,6 +1797,11 @@ impl Node {
             cert: cert.as_ref().map(|c| c.id()),
             work: 0,
         };
+        let chain_root = w.chain.last().map_or(header.signer, |c| c.cert.issuer);
+        let needed_work = required_work(&genesis.genesis, &header, &chain_root).unwrap_or(0);
+        if needed_work > 0 {
+            header = work_for_write(header, needed_work, max_work()).await?;
+        }
         let entry = header.sign(&w.key);
         // The value first, committed: a peer that gets the record can fetch the value
         // at once, and a crash can't leave the ledger pointing at a lost value (the
@@ -2440,10 +2487,15 @@ impl Node {
                         .insert(
                             "rules",
                             Value::Text(format!(
-                                "{} · {} · negate {}",
+                                "{} · {} · negate {}{}",
                                 sameroot_core::logic::presets::describe(&g.genesis.contract.access),
                                 g.genesis.contract.resolution.rule.name(),
-                                g.genesis.contract.resolution.negate.name()
+                                g.genesis.contract.resolution.negate.name(),
+                                sameroot_core::logic::presets::describe_validity(
+                                    &g.genesis.contract.validity
+                                )
+                                .map(|text| format!(" · {text}"))
+                                .unwrap_or_default()
                             )),
                         )
                         .insert("records", Value::Uint(count as u64))

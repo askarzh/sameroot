@@ -128,6 +128,11 @@ struct SelectedDatabase {
     writes_as: Option<SealedSubspace>,
     /// Whether the rules take writes only in the shared subspace.
     takes_only_shared_writes: bool,
+    /// Whether the rules are `open-project`: a device without a certificate writes in the
+    /// shared subspace.
+    is_open_project: bool,
+    /// The owner of the database, when the node tells it.
+    owner: Option<[u8; 32]>,
 }
 
 /// Where the keys of one writer live: the path prefix and, in the shared subspace,
@@ -135,7 +140,13 @@ struct SelectedDatabase {
 struct Namespace {
     prefix: String,
     writer: Option<[u8; 32]>,
+    /// The subspace to read when it is not the usual one of this memory: the owner's, for
+    /// `writer: "owner"` in the shared subspace.
+    subspace: Option<String>,
 }
+
+/// The `writer` that names the records of the owner and their devices.
+const OWNER_WRITER: &str = "owner";
 
 /// Bytes ready to store: sealed for a subspace, or plain when there is no key.
 struct Prepared {
@@ -165,6 +176,18 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".sameroot")
         })
+}
+
+/// The memory key that this server uses: none for `SAMEROOT_MEMORY_KEY=none` (`setting`),
+/// also when a key file exists, otherwise the key in the file at `path`.
+fn chosen_memory_key(
+    setting: Option<&str>,
+    path: &std::path::Path,
+) -> Result<Option<MemoryKey>, String> {
+    if setting == Some("none") {
+        return Ok(None);
+    }
+    MemoryKey::load(path).map_err(|e| format!("memory key {}: {e}", path.display()))
 }
 
 fn key_path() -> PathBuf {
@@ -283,6 +306,10 @@ impl Ctx {
                     .iter()
                     .any(|preset| rules.starts_with(preset))
             }),
+            is_open_project: m
+                .text("rules")
+                .is_some_and(|rules| rules.starts_with("open-project")),
+            owner: m.text("owner").and_then(bytes_from_hex),
         };
         *self.db.borrow_mut() = Some(selected);
         Ok(selected)
@@ -333,7 +360,9 @@ impl Ctx {
             if w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Ok(w.to_ascii_lowercase());
             }
-            return Err("`writer` must be a key of 64 hex digits, or `all` in memory_list".into());
+            return Err(
+                "`writer` must be a key of 64 hex digits, `owner`, or `all` in memory_list".into(),
+            );
         }
         if let Some(own) = self.own_writer.borrow().clone() {
             return Ok(own);
@@ -353,6 +382,14 @@ impl Ctx {
             return Ok(Namespace {
                 prefix: String::new(),
                 writer: None,
+                subspace: None,
+            });
+        }
+        if writer == Some(OWNER_WRITER) {
+            return Ok(Namespace {
+                prefix: String::new(),
+                writer: None,
+                subspace: Some(self.owner_hex(rpc)?),
             });
         }
         let writer_hex = self.writer_hex(writer, rpc)?;
@@ -361,7 +398,27 @@ impl Ctx {
                 bytes_from_hex(&writer_hex).ok_or("the node gave a bad key for this agent")?,
             ),
             prefix: format!("agents/{writer_hex}/"),
+            subspace: None,
         })
+    }
+
+    /// The key of the owner of the selected database, in hex.
+    fn owner_hex(&self, rpc: Rpc) -> Result<String, String> {
+        self.selected_database(rpc)?
+            .owner
+            .map(|owner| sameroot_core::hash::hex(&owner))
+            .ok_or_else(|| "the node did not tell the owner of the database".into())
+    }
+
+    /// Adds what selects the subspace of `namespace` to a read.
+    fn read_from(&self, namespace: &Namespace, mut m: Map) -> Map {
+        match &namespace.subspace {
+            Some(subspace) => {
+                m.insert("subspace", Value::Text(subspace.clone()));
+                m
+            }
+            None => self.in_subspace(m, false),
+        }
     }
 
     /// Adds what selects the shared subspace to a node request.
@@ -454,6 +511,15 @@ impl Ctx {
         let write_right = rpc(request("write.subspace")).ok()?;
         if write_right.flag("delegated") != Some(false) {
             return None;
+        }
+        if self.selected_database(rpc).ok()?.is_open_project {
+            return Some(
+                "this machine has no certificate from the owner of this open project, so it \
+                 cannot write the owner's records. To contribute, set \
+                 SAMEROOT_SUBSPACE=shared for this server; `writer: \"owner\"` then reads the \
+                 owner's records"
+                    .to_owned(),
+            );
         }
         Some(format!(
             "this machine has no certificate from the owner of the database, so it uses a \
@@ -679,7 +745,7 @@ impl Ctx {
             paths.push(plain);
         }
         for path in paths {
-            let mut m = self.in_subspace(request(op), false);
+            let mut m = self.read_from(&namespace, request(op));
             m.insert("path", Value::Text(path.clone()));
             let answer = rpc(m)?;
             if let Some(Value::Map(entry)) = answer.get("entry") {
@@ -692,7 +758,11 @@ impl Ctx {
 
     /// The subspace that a read of this memory asks for: the shared subspace in shared
     /// mode, otherwise the subspace that the node writes in, when it is known.
-    fn read_subspace(&self, rpc: Rpc) -> Result<Option<Subspace>, String> {
+    fn read_subspace(&self, writer: Option<&str>, rpc: Rpc) -> Result<Option<Subspace>, String> {
+        if self.shared && writer == Some(OWNER_WRITER) {
+            let owner = self.selected_database(rpc)?.owner;
+            return Ok(owner.map(|key| Subspace::Owner(PublicKey(key))));
+        }
         if self.shared {
             return Ok(Some(Subspace::Shared));
         }
@@ -750,7 +820,7 @@ impl Ctx {
         };
         let asked = AskedKey {
             database: Some(self.asked_database(rpc)?),
-            subspace: self.read_subspace(rpc)?,
+            subspace: self.read_subspace(writer, rpc)?,
             path: Path::parse(&found.path).ok_or("bad stored path")?,
         };
         let verdict = verify_read(&read_proof, &root, &asked)
@@ -830,11 +900,13 @@ impl Ctx {
     /// can write under the name.
     fn entry_json(&self, e: &Map, name: Option<&str>, with_value: bool, rpc: Rpc) -> Json {
         let path = e.text("path").unwrap_or("");
-        let (writer, inner_path) =
-            match path.strip_prefix("agents/").and_then(|p| p.split_once('/')) {
-                Some((writer, inner)) if self.shared => (Some(writer), inner),
-                _ => (None, path),
-            };
+        let (writer, inner_path) = match path
+            .strip_prefix("agents/")
+            .and_then(|p| p.split_once('/'))
+        {
+            Some((writer, inner)) if e.text("subspace") == Some("shared") => (Some(writer), inner),
+            _ => (None, path),
+        };
         let mut j = json!({
             "ts": e.uint("ts").unwrap_or(0),
             "signer": e.text("signer").unwrap_or(""),
@@ -868,7 +940,7 @@ impl Ctx {
 
 fn tools() -> Json {
     let key = json!({ "type": "string", "description": "A path such as notes/topic (components separated by /)" });
-    let writer = json!({ "type": "string", "description": "In the shared subspace (SAMEROOT_SUBSPACE=shared): the key, in hex, of the agent whose keys to read; default: this agent" });
+    let writer = json!({ "type": "string", "description": "In the shared subspace (SAMEROOT_SUBSPACE=shared): the key, in hex, of the agent whose keys to read, or `owner` for the records of the database owner and their devices; default: this agent" });
     json!([
         { "name": "memory_status",
           "description": "The node and database behind this memory: device, whether the node is offline, database, record count, root (the full ledger root, 64 hex digits: give it to memory_verify on another machine), connected peers, values still missing, a write error, encryption.",
@@ -887,7 +959,7 @@ fn tools() -> Json {
             "limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
             "after": { "type": "string", "description": "the `next` of the previous page" },
             "keys_only": { "type": "boolean" },
-            "writer": { "type": "string", "description": "In the shared subspace: an agent's key in hex, or `all` for every agent's keys; default: this agent" } } } },
+            "writer": { "type": "string", "description": "In the shared subspace: an agent's key in hex, `owner` for the records of the database owner and their devices, or `all` for every agent's keys; default: this agent" } } } },
         { "name": "memory_delete",
           "description": "Delete a key (a signed tombstone; the ledger keeps the record).",
           "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
@@ -909,11 +981,19 @@ fn arg<'a>(args: &'a Json, k: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("`{k}` is required"))
 }
 
-fn list_at(prefix: Option<&str>, ctx: &Ctx, rpc: Rpc) -> Result<Vec<Map>, String> {
+fn list_at(
+    prefix: Option<&str>,
+    namespace: Option<&Namespace>,
+    ctx: &Ctx,
+    rpc: Rpc,
+) -> Result<Vec<Map>, String> {
     let mut out = Vec::new();
     let mut offset = 0;
     loop {
-        let mut m = ctx.in_subspace(request("list"), false);
+        let mut m = match namespace {
+            Some(namespace) => ctx.read_from(namespace, request("list")),
+            None => ctx.in_subspace(request("list"), false),
+        };
         if let Some(p) = prefix {
             m.insert("prefix", Value::Text(p.into()));
         }
@@ -1067,18 +1147,32 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
             let every_writer =
                 ctx.shared && args.get("writer").and_then(Json::as_str) == Some("all");
             if every_writer {
-                entries = list_at(Some("agents"), ctx, rpc)?;
+                entries = list_at(Some("agents"), None, ctx, rpc)?;
             } else {
                 let namespace = ctx.namespace(args.get("writer").and_then(Json::as_str), rpc)?;
                 let under = |p: &str| format!("{}{p}", namespace.prefix);
                 let whole = namespace.prefix.trim_end_matches('/');
                 match (prefix, ctx.hider()) {
-                    (None, _) => entries = list_at((!whole.is_empty()).then_some(whole), ctx, rpc)?,
-                    (Some(p), Some(_)) => {
-                        entries.extend(list_at(Some(&ctx.stored_path(&namespace, p)), ctx, rpc)?);
-                        entries.extend(list_at(Some(&under(p)), ctx, rpc)?);
+                    (None, _) => {
+                        entries = list_at(
+                            (!whole.is_empty()).then_some(whole),
+                            Some(&namespace),
+                            ctx,
+                            rpc,
+                        )?
                     }
-                    (Some(p), None) => entries = list_at(Some(&under(p)), ctx, rpc)?,
+                    (Some(p), Some(_)) => {
+                        entries.extend(list_at(
+                            Some(&ctx.stored_path(&namespace, p)),
+                            Some(&namespace),
+                            ctx,
+                            rpc,
+                        )?);
+                        entries.extend(list_at(Some(&under(p)), Some(&namespace), ctx, rpc)?);
+                    }
+                    (Some(p), None) => {
+                        entries = list_at(Some(&under(p)), Some(&namespace), ctx, rpc)?
+                    }
                 }
             }
             let limit = args
@@ -1589,10 +1683,11 @@ fn main() {
         }
         _ => {}
     }
-    let key = match MemoryKey::load(&key_path()) {
+    let key_setting = std::env::var("SAMEROOT_MEMORY_KEY").ok();
+    let key = match chosen_memory_key(key_setting.as_deref(), &key_path()) {
         Ok(k) => k,
         Err(e) => {
-            eprintln!("sameroot-mcp: memory key {}: {e}", key_path().display());
+            eprintln!("sameroot-mcp: {e}");
             std::process::exit(1);
         }
     };
@@ -3142,6 +3237,68 @@ mod tests {
             assert!(warnings.contains("SAMEROOT_SUBSPACE=shared"), "{warnings}");
             assert!(!warnings.contains("owner delegate"), "{warnings}");
         }
+    }
+
+    #[test]
+    fn a_memory_without_a_key_does_not_take_the_key_file() {
+        let path = std::env::temp_dir().join(format!("sameroot-mcp-key-{}", std::process::id()));
+        let created = MemoryKey::create(&path).unwrap().id_hex();
+        let of_file = chosen_memory_key(None, &path).unwrap().unwrap();
+        assert_eq!(of_file.id_hex(), created);
+        assert!(chosen_memory_key(Some("none"), &path).unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_contributor_reads_the_owners_records_with_writer_owner() {
+        let f = Fake::new();
+        let asked = RefCell::new(Vec::new());
+        let rpc = |m: Map| {
+            if matches!(m.text("op"), Some("get" | "list")) {
+                asked
+                    .borrow_mut()
+                    .push(m.text("subspace").unwrap_or("").to_owned());
+            }
+            f.call(m)
+        };
+        f.store
+            .borrow_mut()
+            .insert("rules/style".into(), b"\"short\"".to_vec());
+        let mut c = ctx(None, true, true);
+        c.shared = true;
+        let rule = call(
+            &c,
+            &rpc,
+            "memory_get",
+            json!({ "key": "rules/style", "writer": "owner" }),
+        );
+        assert_eq!(rule["value"], json!("short"));
+        assert!(rule.get("writer").is_none(), "{rule}");
+        let rules = call(
+            &c,
+            &rpc,
+            "memory_list",
+            json!({ "prefix": "rules", "writer": "owner" }),
+        );
+        assert_eq!(rules["items"][0]["key"], json!("rules/style"));
+        assert!(
+            asked.borrow().iter().all(|subspace| subspace == OWNER_HEX),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_contributor_of_an_open_project_is_told_to_use_the_shared_subspace() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        *f.rules.borrow_mut() = "open-project · lww · negate both · price 20 bits".into();
+        *f.writes_as.borrow_mut() = DEVICE_HEX.into();
+        let c = ctx(Some(MemoryKey::generate()), true, false);
+        let warnings = warnings_of(&call(&c, &rpc, "memory_get", json!({ "key": "a" })));
+        assert!(warnings.contains("SAMEROOT_SUBSPACE=shared"), "{warnings}");
+        *f.writes_as.borrow_mut() = OWNER_HEX.into();
+        let maintainer = call(&c, &rpc, "memory_get", json!({ "key": "a" }));
+        assert!(maintainer.get("warnings").is_none(), "{maintainer}");
     }
 
     #[test]
