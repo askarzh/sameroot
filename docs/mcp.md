@@ -32,19 +32,25 @@ correct.
 
 ### Warnings about the setup
 
-Two mistakes keep a machine apart from the memory of the others, while each write still
-gives `stored: true`. The answers then have a `warnings` list with the command that
-repairs the setup:
+Two mistakes keep a machine apart from the memory of the others, without an error. The
+answers then have a `warnings` list that says what to do:
 
-- **No certificate from the owner.** The machine writes in an area of its own. In a
-  database with `--access owner-only`, such a write is refused instead.
-- **Another memory key, or none.** The machine cannot find the names of the others. The
-  check looks at the first page of the records.
+- **No certificate from the owner.** The machine writes in an area of its own, and each
+  write gives `stored: true`. In a database with `--access owner-only`, such a write is
+  refused instead, and the refusal names the repair.
+- **Another memory key, or none.** The machine cannot find the names of the others. With
+  another key, a write gives `stored: true`; without a key, it is refused. If this machine
+  reads a part of the memory, some other machine wrote with a different key. The warning
+  then lists the records that it cannot read. Decide which key is the right one before you
+  replace a key, and keep a backup of the old one.
 
-`memory_status` always checks. `memory_set` checks, and the reads check when they find
-nothing. `sameroot-mcp keygen` refuses to create a key when the node already holds a
-memory with sealed values; `--force` creates it anyway, for a separate memory. The shared
-subspace has no such warnings: other writers may have keys of their own.
+`memory_status` always checks, `memory_set` and `memory_delete` check, and the reads check
+when they find nothing. The check of the key looks at a sample of 100 records. The result
+"all values have the key of this machine" is kept until the next `memory_status`.
+
+`sameroot-mcp keygen` refuses to create a key when the node already holds a memory with
+sealed values. `--force` creates it anyway, for a separate memory. The shared subspace has
+no such warnings: other writers may have keys of their own.
 
 ## Configuration
 

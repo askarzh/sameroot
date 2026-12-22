@@ -36,39 +36,46 @@ each card is its node's fingerprint, so the same colour means the same records.
 
 ## Quick start: one machine, one agent
 
-1. **Install the binaries and start the node** (Linux x86-64 or arm64, or macOS on
-   Apple Silicon):
+1. **Install the binaries and start the node.** Set `VERSION` to the tag of the
+   [latest release](https://github.com/askarzh/sameroot/releases), and `TARGET` to your
+   platform: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or
+   `aarch64-apple-darwin` (macOS on Apple Silicon). If `shasum` is missing, use
+   `sha256sum`.
 
    ```bash
-   VERSION=v0.2.4                     # the tag of the latest release
-   TARGET=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+   VERSION=v0.2.4
+   TARGET=x86_64-unknown-linux-gnu
    ARCHIVE=sameroot-$VERSION-$TARGET.tar.gz
    curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE
    curl -fLO https://github.com/askarzh/sameroot/releases/download/$VERSION/$ARCHIVE.sha256
-   shasum -a 256 -c $ARCHIVE.sha256   # or: sha256sum -c $ARCHIVE.sha256
+   shasum -a 256 -c $ARCHIVE.sha256
    tar -xzf $ARCHIVE
    mkdir -p ~/.local/bin
    cp sameroot-$VERSION-$TARGET/sameroot sameroot-$VERSION-$TARGET/samerootd \
       sameroot-$VERSION-$TARGET/sameroot-mcp ~/.local/bin/
    export PATH="$HOME/.local/bin:$PATH"
 
-   samerootd 2>>/tmp/samerootd.log &  # the node; its log goes to /tmp/samerootd.log
+   samerootd 2>>/tmp/samerootd.log &
    until sameroot status >/dev/null 2>&1; do sleep 1; done
    ```
+
+   The log of the node goes to `/tmp/samerootd.log`.
 
    Or build them from source (Rust 1.91 or later):
    `cargo build --release -p samerootd -p sameroot -p sameroot-mcp`, then
    `export PATH="$PWD/target/release:$PATH"`.
 
-2. **Create the memory:**
+2. **Create the memory:** the owner key, the database and the memory key.
 
    ```bash
-   sameroot owner init                                  # the owner key, in ~/.sameroot-owner
-   sameroot owner create-db memory --access owner-only  # "database <db>" gives the full id
-   sameroot-mcp keygen                                  # the memory key, in ~/.sameroot/memory.key
+   sameroot owner init
+   sameroot owner create-db memory --access owner-only
+   sameroot-mcp keygen
    ```
 
-   Keep a backup of both keys. Nobody can recover them for you.
+   The line `database <db>` gives the full database id for the next step. Keep a backup of
+   both keys, `~/.sameroot-owner/owner.key` and `~/.sameroot/memory.key`. Nobody can
+   recover them for you.
 
 3. **Register it in your agent.** For Claude Code:
 
@@ -97,34 +104,40 @@ Machine A is the one of the quick start. On machine B, do step 1 (install and st
 Then:
 
 1. On A, print an invite: `sameroot invite`.
-2. On B, join, and show the key of the device:
+2. On B, join with the whole invite that A printed:
 
    ```bash
-   sameroot join 'sameroot:join?v=1&db=…&id=…'          # the whole invite that A printed
+   sameroot join 'sameroot:join?v=1&db=…&id=…'
    until sameroot status | grep -q '^database '; do sleep 1; done
-   sameroot status                                      # the same root as on A; "device <key>"
+   sameroot status
    ```
+
+   `status` shows the same root as on A. The line `device <key>` gives the device key of
+   B.
 
 3. On A, give B the right to write, and copy the memory key. Do not run `keygen` on B:
    a second key splits the memory.
 
    ```bash
-   sameroot owner delegate <db> <device key of B> --name b   # prints a certificate for B
+   sameroot owner delegate <db> <device key of B> --name b
    scp -p ~/.sameroot/memory.key B:.sameroot/memory.key
    ```
 
-4. On B, install the certificate, and compare the memory key:
+4. On B, install the certificate that `delegate` printed, and compare the memory key:
 
    ```bash
-   sameroot cert add <certificate>                      # "this node now writes under it"
-   sameroot-mcp key-id                                  # the same id as on A
+   sameroot cert add <certificate>
+   sameroot-mcp key-id
    ```
+
+   The answer of `cert add` says "this node now writes under it". `key-id` gives the same
+   id as on A.
 
 5. On B, do steps 3 and 4 of the quick start, with an agent name for that machine, for
    example `SAMEROOT_AGENT=claude-b`.
 
-If B cannot see the notes of A, call `memory_status` on B. Its `warnings` name a missing
-certificate or a different memory key, and the command that repairs it.
+If B cannot see the notes of A, call `memory_status` on B (after v0.2.4). Its `warnings`
+name a missing certificate or a different memory key, and the repair.
 
 A third machine joins with an invite from A or B. The nodes then tell each other their
 peers, so each machine syncs with each other one, also while A is offline.
@@ -191,7 +204,7 @@ by comparing fingerprints, and uses iroh and iroh-blobs.
 | | iroh-docs | Sameroot |
 |---|---|---|
 | Who may write | Whoever holds the secret key of the document | A rule program in the genesis decides. The owner certifies each device, and one key can be revoked |
-| What is kept | The newest entry of each author and key. A newer entry removes the older ones under its key prefix | Every signed record. A revocation can bring back the value from before a leak |
+| What is kept | The newest entry of each author and key. A newer entry removes the older ones of the same author under its key prefix | Every signed record. A revocation can bring back the value from before a leak |
 | How two copies compare | Fingerprints of ranges, exchanged in a sync session | One Merkle root for the whole set, and a proof for one record that another process can check |
 | Form | A library to build on, by the authors of iroh | A node, a command-line tool and an MCP server; much younger |
 | Growth | Replaced entries go away | The ledger grows until the owner starts a successor |
@@ -207,12 +220,12 @@ with no central server, works offline, and has an MCP server.
 |---|---|---|
 | Network | Tailscale, a private network between the devices | Direct connections over the internet, or a relay that forwards encrypted traffic. No VPN |
 | Who signs | Each device | Each device, and each agent with a key of its own |
-| Who may read | Only devices that the owner admitted | Anyone who knows the database id gets the records. The memory encrypts its values and hides its key names |
+| Who may read | Devices on your Tailscale network. With `hv sync auth enforce` (not the default), only devices that the owner admitted | Anyone who knows the database id gets the records. The memory encrypts its values and hides its key names |
 | Encryption of the memory | Described for secrets (capsules) | Every value, with the owner's memory key |
 | What decides a value | Confidence from independent agreement, and the reader sees disagreement | The rule of the database, for example the newest write |
 | Finding a note | Full-text search | By key and by prefix. No search yet |
 | Setup | An install script and a one-line invite | More steps by hand |
-| Losing the owner key | Admitted devices can elect a new owner | No recovery yet |
+| Losing the owner key | Backup or escrow in the hive. If the owner turned elections on before, admitted devices can elect a new owner | Your own backup only. No recovery yet |
 | License | AGPL-3.0 | MIT |
 
 HiveMind is the better choice for a memory with search and trust scores between your own
@@ -253,6 +266,8 @@ through n0's public relays.
 - Use the same release on every machine.
 - Use v0.2.1 or later: it has `sameroot offline` (demonstration 2) and public
   discovery.
+- The commands have comments (`# …`). If you paste them into zsh, the default shell of
+  macOS, run `setopt interactivecomments` first.
 - The agent steps use Claude Code. Any MCP client works; [docs/mcp.md](docs/mcp.md)
   shows Codex and Antigravity.
 

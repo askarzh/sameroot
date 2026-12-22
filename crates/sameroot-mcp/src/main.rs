@@ -58,7 +58,9 @@ use std::time::Duration;
 use sameroot_core::cbor::{Map, Value};
 use sameroot_core::{AskedKey, Digest, Path, PublicKey, ReadProof, Subspace, verify_read};
 use sameroot_rpc::{Fields, request};
-use sameroot_seal::{MemoryKey, SealedSubspace, is_hidden_path, is_sealed, sealed_key_id};
+use sameroot_seal::{
+    HIDDEN_ROOT, MemoryKey, SealedSubspace, is_hidden_path, is_sealed, sealed_key_id,
+};
 use serde_json::{Value as Json, json};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -76,6 +78,8 @@ const ENVELOPE: &str = "$sameroot";
 /// Keys per `memory_list` page by default, and at most.
 const LIST_PAGE: u64 = 100;
 const LIST_MAX: u64 = 1000;
+/// Records that a check of the memory key looks at.
+const KEY_SAMPLE: u64 = 100;
 
 /// A call to the node: request in, response (with `ok: true`) or error out.
 type Rpc<'a> = &'a dyn Fn(Map) -> Result<Map, String>;
@@ -95,18 +99,22 @@ struct Ctx {
     /// `SAMEROOT_WRITE_PREFIXES`: the prefixes that this agent may write under, each
     /// as its components; empty: every name.
     write_prefixes: Vec<Vec<String>>,
-    /// The result of the check for values that another memory key sealed, once the
-    /// database had sealed values to check.
-    foreign_key: RefCell<Option<ForeignKeyCheck>>,
+    /// The subspace (`writesAs`) in which the last check found no value that another
+    /// memory key sealed, so that a write does not repeat the check.
+    checked_subspace: RefCell<Option<String>>,
 }
 
-/// What the check for values that another memory key sealed gave.
-#[derive(Clone)]
-enum ForeignKeyCheck {
-    /// Each sealed value that was looked at has the key id of this machine.
-    AllOurs,
-    /// Some values have another key id: the warning about them.
-    Warning(String),
+/// The records that a check of the memory key looked at.
+#[derive(Default)]
+struct KeySample {
+    /// The number of values sealed with the key of this machine.
+    ours: usize,
+    /// The stored paths of values sealed with another key.
+    foreign_paths: Vec<String>,
+    /// The ids of the other keys.
+    foreign_ids: std::collections::BTreeSet<String>,
+    /// The number of values that are not sealed.
+    plain: usize,
 }
 
 /// The selected database, as the node's `status` told it.
@@ -118,8 +126,8 @@ struct SelectedDatabase {
     origin: [u8; 32],
     /// The subspace this node writes in (`writesAs`), as the node told it last.
     writes_as: Option<SealedSubspace>,
-    /// The owner of the database, when the node tells it.
-    owner: Option<[u8; 32]>,
+    /// Whether the rules take writes only in the shared subspace.
+    takes_only_shared_writes: bool,
 }
 
 /// Where the keys of one writer live: the path prefix and, in the shared subspace,
@@ -165,21 +173,26 @@ fn key_path() -> PathBuf {
         .unwrap_or_else(|| home().join("memory.key"))
 }
 
+/// Adds the database and the agent of this server to a request. A request that names a
+/// database keeps it. With an agent, the node signs the writes with the key of that agent
+/// (design 0004 §3).
+fn with_selection(mut req: Map, db: &str, agent: &str) -> Map {
+    if !db.is_empty() && req.get("db").is_none() {
+        req.insert("db", Value::Text(db.to_owned()));
+    }
+    if !agent.is_empty() {
+        req.insert("agent", Value::Text(agent.to_owned()));
+    }
+    req
+}
+
 fn node_rpc(req: Map) -> Result<Map, String> {
     let socket = home().join("samerootd.sock");
-    let mut req = req;
-    if let Ok(db) = std::env::var("SAMEROOT_DB")
-        && !db.is_empty()
-    {
-        req.insert("db", Value::Text(db));
-    }
-    // Writes are signed by this agent's own key (design 0004 §3), so one agent can be
-    // revoked without the others.
-    if let Ok(agent) = std::env::var("SAMEROOT_AGENT")
-        && !agent.is_empty()
-    {
-        req.insert("agent", Value::Text(agent));
-    }
+    let req = with_selection(
+        req,
+        &std::env::var("SAMEROOT_DB").unwrap_or_default(),
+        &std::env::var("SAMEROOT_AGENT").unwrap_or_default(),
+    );
     let resp = sameroot_rpc::call(&socket, &req).map_err(|e| {
         format!(
             "no Sameroot node at {} ({e}); is samerootd running?",
@@ -265,7 +278,11 @@ impl Ctx {
             id: bytes_from_hex(own_id).ok_or("bad database id from the node")?,
             origin: bytes_from_hex(id).ok_or("bad database id from the node")?,
             writes_as: m.text("writesAs").and_then(|text| text.parse().ok()),
-            owner: m.text("owner").and_then(bytes_from_hex),
+            takes_only_shared_writes: m.text("rules").is_some_and(|rules| {
+                ["public-shared", "shared-writers", "namespace-per-writer"]
+                    .iter()
+                    .any(|preset| rules.starts_with(preset))
+            }),
         };
         *self.db.borrow_mut() = Some(selected);
         Ok(selected)
@@ -419,18 +436,23 @@ impl Ctx {
     }
 
     /// The warning that this machine writes outside the memory of the database owner,
-    /// because it has no certificate from the owner. Such a machine sees only its own
-    /// records, and the other machines do not see them. None in the shared subspace,
-    /// where no certificate is needed, and when the node does not tell the owner.
+    /// because it has no certificate. Such a machine sees only its own records, and the
+    /// other machines do not see them. When the rules take writes only in the shared
+    /// subspace, the warning says to use it instead. None in the shared subspace, where no
+    /// certificate is needed.
     fn missing_certificate_warning(&self, rpc: Rpc) -> Option<String> {
         if self.shared {
             return None;
         }
-        let SealedSubspace::Owner(writes_as) = self.write_subspace(rpc).ok()? else {
-            return None;
-        };
-        let selected = self.selected_database(rpc).ok()?;
-        if selected.owner? == writes_as {
+        if self.selected_database(rpc).ok()?.takes_only_shared_writes {
+            return Some(
+                "the rules of this database take writes only in the shared subspace: set \
+                 SAMEROOT_SUBSPACE=shared for this server"
+                    .to_owned(),
+            );
+        }
+        let write_right = rpc(request("write.subspace")).ok()?;
+        if write_right.flag("delegated") != Some(false) {
             return None;
         }
         Some(format!(
@@ -439,68 +461,95 @@ impl Ctx {
              see its notes. On the owner's machine run `sameroot owner delegate {} {} --name \
              <name>`, then here `sameroot cert add <certificate>`. Notes already written here \
              stay in the separate area: write them again after that",
-            sameroot_core::hash::hex(&selected.id),
-            sameroot_core::hash::hex(&writes_as),
+            write_right.text("db")?,
+            write_right.text("writesAs")?,
         ))
     }
 
-    /// The warning that the memory has values sealed with another memory key, from the
-    /// first page of its records. None in the shared subspace, where other writers may
-    /// have keys of their own.
-    fn foreign_key_warning(&self, rpc: Rpc) -> Option<String> {
+    /// Adds the certificate warning to a refusal by the rules of the database, which is
+    /// the usual result of a missing certificate.
+    fn explain_refusal(&self, refusal: String, rpc: Rpc) -> String {
+        if !refusal.contains("access refused") {
+            return refusal;
+        }
+        match self.missing_certificate_warning(rpc) {
+            Some(warning) => format!("{refusal}: {warning}"),
+            None => refusal,
+        }
+    }
+
+    /// The warning that the memory has values sealed with another memory key, from a
+    /// sample of its records. When this machine reads a part of the values, the warning
+    /// does not say which key is the right one, and never to replace the key here. None
+    /// in the shared subspace, where other writers may have keys of their own.
+    fn foreign_key_warning(&self, repeat_check: bool, rpc: Rpc) -> Option<String> {
         if self.shared {
             return None;
         }
-        if let Some(known) = self.foreign_key.borrow().clone() {
-            return match known {
-                ForeignKeyCheck::AllOurs => None,
-                ForeignKeyCheck::Warning(warning) => Some(warning),
-            };
-        }
-        let own_id = self.key.as_ref().map(MemoryKey::id_hex);
-        let page = rpc(request("list")).ok()?;
-        let sealed_with: Vec<String> = page
-            .list("entries")
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(|entry| match entry {
-                Value::Map(entry) => entry.bytes("value").and_then(sealed_key_id),
-                _ => None,
-            })
-            .collect();
-        if sealed_with.is_empty() {
+        let subspace = rpc(request("write.subspace"))
+            .ok()?
+            .text("writesAs")?
+            .to_owned();
+        if !repeat_check && self.checked_subspace.borrow().as_deref() == Some(&*subspace) {
             return None;
         }
-        let foreign_ids: std::collections::BTreeSet<&str> = sealed_with
+        let own_id = self.key.as_ref().map(MemoryKey::id_hex);
+        let sample = sample_keys(None, own_id.as_deref(), rpc)?;
+        if sample.foreign_paths.is_empty() {
+            let is_conclusive = sample.ours > 0 || (own_id.is_none() && sample.plain > 0);
+            *self.checked_subspace.borrow_mut() = is_conclusive.then_some(subspace);
+            return None;
+        }
+        *self.checked_subspace.borrow_mut() = None;
+        let foreign_ids = sample
+            .foreign_ids
             .iter()
             .map(String::as_str)
-            .filter(|id| Some(*id) != own_id.as_deref())
-            .collect();
-        let check = if foreign_ids.is_empty() {
-            ForeignKeyCheck::AllOurs
-        } else {
-            let foreign_ids: Vec<&str> = foreign_ids.into_iter().collect();
-            ForeignKeyCheck::Warning(format!(
-                "this memory has values sealed with another memory key ({}), and this machine \
-                 has {}. It cannot read those values or find their names. If this memory is \
-                 also on another machine, copy memory.key from there to {} (`scp -p`), compare \
-                 `sameroot-mcp key-id` on both, and start the agent again. Do not create a new \
-                 key",
-                foreign_ids.join(", "),
-                own_id.map_or("no key".to_owned(), |id| format!("the key {id}")),
+            .collect::<Vec<_>>()
+            .join(", ");
+        let Some(own_id) = own_id else {
+            return Some(format!(
+                "the values of this memory are sealed with the memory key {foreign_ids}, and \
+                 this machine has no key, so it cannot find or read them. Copy memory.key from \
+                 the machine that has it to {} (`scp -p`), and start the agent again. Do not \
+                 create a new key",
                 key_path().display(),
-            ))
+            ));
         };
-        *self.foreign_key.borrow_mut() = Some(check);
-        self.foreign_key_warning(rpc)
+        if sample.ours == 0 {
+            return Some(format!(
+                "the values of this memory are sealed with the memory key {foreign_ids}, and \
+                 this machine has the key {own_id}, so it cannot find or read them. Compare \
+                 `sameroot-mcp key-id` on the machines. If the key of the other machine is the \
+                 right one, move {} to a backup, copy memory.key from the other machine \
+                 (`scp -p`), and start the agent again",
+                key_path().display(),
+            ));
+        }
+        let shown_paths = sample
+            .foreign_paths
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "{} record(s) of this memory are sealed with another memory key ({foreign_ids}) \
+             than the key of this machine ({own_id}), so a machine wrote with a different key. \
+             Do not replace a key yet: compare `sameroot-mcp key-id` on the machines, and keep \
+             the key that opens the notes you need. When all machines have that key, write the \
+             lost notes again and remove the unreadable records with memory_delete: {shown_paths}",
+            sample.foreign_paths.len(),
+        ))
     }
 
     /// Adds `warnings` to an answer when the setup of this machine keeps it apart from
-    /// the memory of the other machines.
-    fn with_setup_warnings(&self, mut answer: Json, rpc: Rpc) -> Json {
+    /// the memory of the other machines. `repeat_check` looks at the memory key again,
+    /// also after a check without a result.
+    fn with_setup_warnings(&self, mut answer: Json, repeat_check: bool, rpc: Rpc) -> Json {
         let warnings: Vec<String> = [
             self.missing_certificate_warning(rpc),
-            self.foreign_key_warning(rpc),
+            self.foreign_key_warning(repeat_check, rpc),
         ]
         .into_iter()
         .flatten()
@@ -678,7 +727,11 @@ impl Ctx {
         let found = match self.find_answer("prove", name, false, writer, rpc) {
             Ok(Some(found)) => found,
             Ok(None) => {
-                return Ok(self.with_setup_warnings(json!({ "found": false, "key": name }), rpc));
+                return Ok(self.with_setup_warnings(
+                    json!({ "found": false, "key": name }),
+                    false,
+                    rpc,
+                ));
             }
             Err(e) if e.starts_with("unknown op") => {
                 return Err("the node has no `prove` request: update samerootd".into());
@@ -887,10 +940,7 @@ fn put_value(ctx: &Ctx, path: &str, bytes: &[u8], rpc: Rpc) -> Result<Option<Map
     let mut m = ctx.in_subspace(request("put"), true);
     m.insert("path", Value::Text(path.to_owned()))
         .insert("value", Value::Bytes(bytes.to_vec()));
-    let answer = rpc(m).map_err(|refusal| match ctx.missing_certificate_warning(rpc) {
-        Some(warning) => format!("{refusal}: {warning}"),
-        None => refusal,
-    })?;
+    let answer = rpc(m).map_err(|refusal| ctx.explain_refusal(refusal, rpc))?;
     Ok(match answer.get("entry") {
         Some(Value::Map(e)) => Some(e.clone()),
         _ => None,
@@ -943,8 +993,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                            None => json!({ "values": if ctx.allow_plaintext { "plaintext (allowed)" } else { "no key: writes refused" },
                                            "names": "public" }),
                        } });
-            *ctx.foreign_key.borrow_mut() = None;
-            Ok(ctx.with_setup_warnings(status, rpc))
+            Ok(ctx.with_setup_warnings(status, true, rpc))
         }
         "memory_set" => {
             let key = arg(args, "key")?;
@@ -974,6 +1023,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
             Ok(ctx.with_setup_warnings(
                 json!({ "stored": true, "key": key, "encrypted": prepared.sealed_for.is_some(),
                        "nameHidden": ctx.hider().is_some(), "id": id, "ts": ts }),
+                false,
                 rpc,
             ))
         }
@@ -986,7 +1036,9 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
                     j["found"] = json!(true);
                     Ok(j)
                 }
-                None => Ok(ctx.with_setup_warnings(json!({ "found": false, "key": key }), rpc)),
+                None => {
+                    Ok(ctx.with_setup_warnings(json!({ "found": false, "key": key }), false, rpc))
+                }
             }
         }
         "memory_verify" => {
@@ -1077,7 +1129,7 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
             let items: Vec<Json> = page.into_iter().map(|(_, j)| j).collect();
             let listed = json!({ "count": total, "items": items, "next": next });
             Ok(if total == 0 || some_names_unreadable {
-                ctx.with_setup_warnings(listed, rpc)
+                ctx.with_setup_warnings(listed, some_names_unreadable, rpc)
             } else {
                 listed
             })
@@ -1092,8 +1144,8 @@ fn call_tool(name: &str, args: &Json, ctx: &Ctx, rpc: Rpc) -> Result<Json, Strin
             };
             let mut m = ctx.in_subspace(request("del"), true);
             m.insert("path", Value::Text(path));
-            rpc(m)?;
-            Ok(json!({ "deleted": true, "key": key }))
+            rpc(m).map_err(|refusal| ctx.explain_refusal(refusal, rpc))?;
+            Ok(ctx.with_setup_warnings(json!({ "deleted": true, "key": key }), false, rpc))
         }
         other => Err(format!("unknown tool {other}")),
     }
@@ -1422,30 +1474,59 @@ fn write_prefixes_from(setting: Option<&str>) -> Result<Vec<Vec<String>>, String
     Ok(prefixes)
 }
 
+/// How the values of a memory are sealed, compared with the key id `own_id`: from at most
+/// [`KEY_SAMPLE`] records with hidden names, or, when there are none, of the others.
+/// `memory` names a database and a subspace; by default, those of the request. None when
+/// the node does not answer.
+fn sample_keys(memory: Option<(&str, &str)>, own_id: Option<&str>, rpc: Rpc) -> Option<KeySample> {
+    let mut sample = KeySample::default();
+    for prefix in [Some(HIDDEN_ROOT), None] {
+        let mut list = request("list");
+        list.insert("limit", Value::Uint(KEY_SAMPLE))
+            .insert_opt("prefix", prefix.map(|p| Value::Text(p.to_owned())));
+        if let Some((db, subspace)) = memory {
+            list.insert("db", Value::Text(db.to_owned()))
+                .insert("subspace", Value::Text(subspace.to_owned()));
+        }
+        let page = rpc(list).ok()?;
+        for entry in page.list("entries").unwrap_or(&[]) {
+            let Value::Map(entry) = entry else { continue };
+            let Some(value) = entry.bytes("value") else {
+                continue;
+            };
+            match sealed_key_id(value) {
+                None => sample.plain += 1,
+                Some(id) if Some(&*id) == own_id => sample.ours += 1,
+                Some(id) => {
+                    sample
+                        .foreign_paths
+                        .push(entry.text("path").unwrap_or("").to_owned());
+                    sample.foreign_ids.insert(id);
+                }
+            }
+        }
+        if sample.ours > 0 || !sample.foreign_paths.is_empty() {
+            break;
+        }
+    }
+    Some(sample)
+}
+
 /// The id of a database on the node whose owner's memory already has sealed values: a
-/// new memory key would split that memory. None when there is no such database, or when
-/// no node answers.
-fn sealed_memory_on_node(rpc: Rpc) -> Option<String> {
+/// new memory key would split that memory. Only databases whose id starts with
+/// `db_prefix` count. None when there is no such database, or when no node answers.
+fn sealed_memory_on_node(db_prefix: &str, rpc: Rpc) -> Option<String> {
     let status = rpc(request("status")).ok()?;
     status.list("databases")?.iter().find_map(|database| {
         let Value::Map(database) = database else {
             return None;
         };
         let (id, owner) = (database.text("id")?, database.text("owner")?);
-        let mut list = request("list");
-        list.insert("db", Value::Text(id.to_owned()))
-            .insert("subspace", Value::Text(owner.to_owned()));
-        let page = rpc(list).ok()?;
-        page.list("entries")?
-            .iter()
-            .any(|entry| match entry {
-                Value::Map(entry) => {
-                    entry.bytes("value").is_some_and(is_sealed)
-                        || entry.text("path").is_some_and(is_hidden_path)
-                }
-                _ => false,
-            })
-            .then(|| id.to_owned())
+        if !id.starts_with(db_prefix) {
+            return None;
+        }
+        let sample = sample_keys(Some((id, owner)), None, rpc)?;
+        (!sample.foreign_paths.is_empty()).then(|| id.to_owned())
     })
 }
 
@@ -1461,7 +1542,10 @@ fn main() {
             let forced = args.iter().any(|a| a == "--force");
             if !forced
                 && !path.exists()
-                && let Some(db) = sealed_memory_on_node(&node_rpc)
+                && let Some(db) = sealed_memory_on_node(
+                    &std::env::var("SAMEROOT_DB").unwrap_or_default(),
+                    &node_rpc,
+                )
             {
                 eprintln!(
                     "keygen: this node holds the database {}…, which already has values sealed \
@@ -1537,7 +1621,7 @@ fn main() {
         shared,
         own_writer: RefCell::new(None),
         write_prefixes,
-        foreign_key: RefCell::new(None),
+        checked_subspace: RefCell::new(None),
     };
     if args.first().map(String::as_str) == Some("--http") {
         let Some(address) = args.get(1) else {
@@ -1579,7 +1663,6 @@ mod tests {
     use sameroot_core::ledger::{Kind, Trie};
     use sameroot_core::logic::presets;
     use sameroot_core::{Area, Cert, Genesis, Header, Op, SecretKey, SignedGenesis, value_hash};
-    use sameroot_seal::HIDDEN_ROOT;
     use std::collections::BTreeMap;
 
     const DB_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
@@ -1606,6 +1689,7 @@ mod tests {
         /// The database id that `status` lists: `DB_HEX`, or the database of the
         /// proofs in the tests of `memory_verify`.
         listed_database: RefCell<String>,
+        rules: RefCell<String>,
     }
 
     impl Fake {
@@ -1622,6 +1706,7 @@ mod tests {
                 status_calls: RefCell::new(0),
                 changes_proof_values: RefCell::new(false),
                 listed_database: RefCell::new(DB_HEX.into()),
+                rules: RefCell::new("own-subspace · lww · negate author".into()),
             }
         }
 
@@ -1766,13 +1851,18 @@ mod tests {
                     let mut db = Map::new();
                     db.insert("id", Value::Text(self.listed_database.borrow().clone()))
                         .insert("owner", Value::Text(OWNER_HEX.into()))
+                        .insert("rules", Value::Text(self.rules.borrow().clone()))
                         .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
                     out.insert("device", Value::Text("dd".into()))
                         .insert("databases", Value::Array(vec![Value::Map(db)]));
                 }
                 "write.subspace" if self.answers_write_subspace => {
                     out.insert("db", Value::Text(self.listed_database.borrow().clone()))
-                        .insert("writesAs", Value::Text(self.writes_as.borrow().clone()));
+                        .insert("writesAs", Value::Text(self.writes_as.borrow().clone()))
+                        .insert(
+                            "delegated",
+                            Value::Bool(*self.writes_as.borrow() != DEVICE_HEX),
+                        );
                 }
                 "agent.key" => {
                     out.insert("key", Value::Text(AGENT_HEX.into()));
@@ -1793,7 +1883,7 @@ mod tests {
             shared: false,
             own_writer: RefCell::new(None),
             write_prefixes: Vec::new(),
-            foreign_key: RefCell::new(None),
+            checked_subspace: RefCell::new(None),
         }
     }
 
@@ -2858,6 +2948,7 @@ mod tests {
             ("memory_verify", json!({ "key": "notes/a" })),
             ("memory_list", json!({ "prefix": "notes" })),
             ("memory_set", json!({ "key": "notes/a", "value": 1 })),
+            ("memory_delete", json!({ "key": "notes/a" })),
         ] {
             let warnings = warnings_of(&call(&c, &rpc, tool, arguments));
             assert!(warnings.contains(&command), "{tool}: {warnings}");
@@ -2889,6 +2980,10 @@ mod tests {
         *f.writes_as.borrow_mut() = OWNER_HEX.into();
         let refusal = call_tool("memory_set", &arguments, &c, &rpc).unwrap_err();
         assert_eq!(refusal, "rejected: access refused by the contract");
+        assert_eq!(
+            c.explain_refusal("database a was succeeded by b".into(), &rpc),
+            "database a was succeeded by b"
+        );
     }
 
     #[test]
@@ -2972,6 +3067,107 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_that_reads_a_part_of_the_memory_is_not_told_to_replace_its_key() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        let right = ctx(Some(MemoryKey::from_bytes(&[3; 32]).unwrap()), true, false);
+        let wrong = ctx(Some(MemoryKey::from_bytes(&[4; 32]).unwrap()), true, false);
+        let note = json!({ "key": "a", "value": 1 });
+        call(&right, &rpc, "memory_set", note.clone());
+        call(&wrong, &rpc, "memory_set", note);
+        let stray = wrong.stored_path(&wrong.namespace(None, &rpc).unwrap(), "a");
+        let warnings = warnings_of(&call(&right, &rpc, "memory_status", json!({})));
+        assert!(warnings.contains("Do not replace a key yet"), "{warnings}");
+        assert!(!warnings.contains("copy memory.key"), "{warnings}");
+        assert!(warnings.contains(&stray), "{warnings}");
+        call(&right, &rpc, "memory_delete", json!({ "key": stray }));
+        for (tool, arguments) in [
+            ("memory_status", json!({})),
+            ("memory_get", json!({ "key": "none" })),
+        ] {
+            let answer = call(&right, &rpc, tool, arguments);
+            assert!(answer.get("warnings").is_none(), "{tool}: {answer}");
+        }
+    }
+
+    #[test]
+    fn the_memory_key_is_checked_again_when_the_write_subspace_changes() {
+        let f = Fake::new();
+        let own_area = RefCell::new(true);
+        let rpc = |m: Map| {
+            if *own_area.borrow() && m.text("op") == Some("list") {
+                let sealed = MemoryKey::from_bytes(&[4; 32]).unwrap().seal(
+                    &[7; 32],
+                    &SealedSubspace::Shared,
+                    "~/x",
+                    b"1",
+                );
+                let mut entry = Map::new();
+                entry
+                    .insert("path", Value::Text("~/x".into()))
+                    .insert("value", Value::Bytes(sealed));
+                let mut page = sameroot_rpc::ok();
+                page.insert("entries", Value::Array(vec![Value::Map(entry)]));
+                return Ok(page);
+            }
+            f.call(m)
+        };
+        *f.writes_as.borrow_mut() = DEVICE_HEX.into();
+        let c = ctx(Some(MemoryKey::from_bytes(&[4; 32]).unwrap()), true, false);
+        let alone = warnings_of(&call(&c, &rpc, "memory_get", json!({ "key": "a" })));
+        assert!(!alone.contains("sealed with"), "{alone}");
+        let other = ctx(Some(MemoryKey::from_bytes(&[3; 32]).unwrap()), true, false);
+        *own_area.borrow_mut() = false;
+        *f.writes_as.borrow_mut() = OWNER_HEX.into();
+        call(
+            &other,
+            &rpc,
+            "memory_set",
+            json!({ "key": "a", "value": 1 }),
+        );
+        let joined = warnings_of(&call(&c, &rpc, "memory_get", json!({ "key": "a" })));
+        assert!(joined.contains("sealed with"), "{joined}");
+    }
+
+    #[test]
+    fn a_database_with_shared_writes_only_names_the_shared_subspace() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        *f.writes_as.borrow_mut() = DEVICE_HEX.into();
+        *f.rules.borrow_mut() = "namespace-per-writer · lww · negate author".into();
+        for writes_as in [DEVICE_HEX, OWNER_HEX] {
+            *f.writes_as.borrow_mut() = writes_as.into();
+            let c = ctx(Some(MemoryKey::generate()), true, false);
+            let warnings = warnings_of(&call(&c, &rpc, "memory_get", json!({ "key": "a" })));
+            assert!(warnings.contains("SAMEROOT_SUBSPACE=shared"), "{warnings}");
+            assert!(!warnings.contains("owner delegate"), "{warnings}");
+        }
+    }
+
+    #[test]
+    fn a_writer_with_a_certificate_of_another_authority_has_no_warning() {
+        let f = Fake::new();
+        let rpc = |m| f.call(m);
+        *f.writes_as.borrow_mut() = OTHER_HEX.into();
+        let c = ctx(Some(MemoryKey::generate()), true, false);
+        let stored = call(&c, &rpc, "memory_set", json!({ "key": "a", "value": 1 }));
+        assert!(stored.get("warnings").is_none(), "{stored}");
+    }
+
+    #[test]
+    fn a_request_that_names_a_database_keeps_it() {
+        let mut named = request("list");
+        named.insert("db", Value::Text("named".into()));
+        assert_eq!(
+            with_selection(named, "selected", "").text("db"),
+            Some("named")
+        );
+        let selected = with_selection(request("list"), "selected", "claude");
+        assert_eq!(selected.text("db"), Some("selected"));
+        assert_eq!(selected.text("agent"), Some("claude"));
+    }
+
+    #[test]
     fn the_refusal_without_a_key_says_first_to_copy_the_key() {
         let refusal = ctx(None, true, false).check_writes_allowed().unwrap_err();
         let copy = refusal.find("copy memory.key").expect("the copy is named");
@@ -2985,16 +3181,22 @@ mod tests {
     fn keygen_is_refused_when_the_node_holds_a_memory_sealed_with_another_key() {
         let f = Fake::new();
         let rpc = |m| f.call(m);
-        assert_eq!(sealed_memory_on_node(&rpc), None, "an empty database");
+        assert_eq!(sealed_memory_on_node("", &rpc), None, "an empty database");
         f.store
             .borrow_mut()
             .insert("notes/hello".into(), b"\"hi\"".to_vec());
-        assert_eq!(sealed_memory_on_node(&rpc), None, "plain values only");
+        assert_eq!(sealed_memory_on_node("", &rpc), None, "plain values only");
         let c = ctx(Some(MemoryKey::generate()), true, false);
         call(&c, &rpc, "memory_set", json!({ "key": "a", "value": 1 }));
-        assert_eq!(sealed_memory_on_node(&rpc), Some(DB_HEX.to_owned()));
+        assert_eq!(sealed_memory_on_node("", &rpc), Some(DB_HEX.to_owned()));
+        assert_eq!(sealed_memory_on_node("0707", &rpc), Some(DB_HEX.to_owned()));
+        assert_eq!(
+            sealed_memory_on_node("0808", &rpc),
+            None,
+            "another database"
+        );
         let no_node = |_: Map| -> Result<Map, String> { Err("no node".into()) };
-        assert_eq!(sealed_memory_on_node(&no_node), None);
+        assert_eq!(sealed_memory_on_node("", &no_node), None);
     }
 
     #[test]

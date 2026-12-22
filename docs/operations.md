@@ -13,6 +13,9 @@ running node.
 This example makes a database on machine A and replicates it on machine B. Do the
 steps in this order.
 
+The commands have comments (`# …`). If you paste them into zsh, the default shell of macOS,
+run `setopt interactivecomments` first.
+
 1. Install `samerootd`, `sameroot` and `sameroot-mcp` on each machine, in a directory
    on `PATH`. Use the release archives (see the README) or `cargo build --release`.
 2. On A, start the node and wait until it answers:
@@ -382,7 +385,8 @@ certificate, or after a void of it, the node gives the agent a new key and a new
 certificate at its next write. A key with a voided certificate is not used or
 certified again. If you do not
 know when an agent's key leaked, void each valid certificate of that agent:
-`sameroot certs` lists them by name and marks the voided ones.
+`sameroot certs` lists them by name and marks the voided ones, also when a
+certificate above them in the chain is voided.
 
 Thus a void stops a leaked key, not an agent on your machine. To stop an agent, remove its
 MCP registration.

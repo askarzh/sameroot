@@ -215,6 +215,24 @@ fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
     Ok(seed)
 }
 
+/// The nearest voided certificate above `cert` in its chain, if there is one: the void
+/// covers each entry whose chain contains it.
+fn voided_ancestor(
+    cert: &SignedCert,
+    certs: &[SignedCert],
+    void_targets: &[VoidTarget],
+) -> Option<Digest> {
+    let mut parent = cert.cert.parent;
+    for _ in 0..certs.len() {
+        let id = parent?;
+        if void_targets.contains(&VoidTarget::Cert(id)) {
+            return Some(id);
+        }
+        parent = certs.iter().find(|c| c.id() == id)?.cert.parent;
+    }
+    None
+}
+
 /// Replaces the key at `path` with a new one, created as [`load_or_create_key`] does.
 /// The new key is complete on disk before it takes the place of the old one.
 fn replace_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
@@ -2780,6 +2798,11 @@ impl Node {
                             .insert(
                                 "voided",
                                 Value::Bool(void_targets.contains(&VoidTarget::Cert(c.id()))),
+                            )
+                            .insert_opt(
+                                "voidedThrough",
+                                voided_ancestor(c, &certs, &void_targets)
+                                    .map(|id| Value::Text(id.to_hex())),
                             );
                         Value::Map(m)
                     })
