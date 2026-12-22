@@ -336,11 +336,12 @@ A change of the rules means a new database.
 
 ### A price for strangers
 
-`--price BITS` makes each write of a stranger cost computing time. The owner and the
-devices that the owner delegated write free.
+`--price BITS` makes each write cost computing time. Only writes in the owner's subspace
+are free, for the owner and the devices that the owner delegated. A write in the shared
+subspace carries no certificate, so there a delegated device pays too.
 
 ```bash
-sameroot owner create-db ideas --access namespace-per-writer --price 20 --price-above 4096:24
+sameroot owner create-db ideas --price 20 --price-above 4096:24
 ```
 
 - The price is a number of leading zero bits in the id of the record. Each bit doubles the
@@ -372,7 +373,9 @@ sameroot owner create-db my-project --access open-project
 - **Contributors** join with an invite and need no permission. Each key writes only under
   its own name, and pays `--price` (default: 20 bits).
 - **Moderation:** a maintainer cancels a record of anyone with `sameroot negate <entry
-  id>`. The record stays in the ledger and loses its effect on every node. Nobody else can
+  id>`; `sameroot list --shared` shows the ids, and the first digits are enough. An
+  earlier record of the same key then counts again, so cancel that one too if it is bad.
+  The record stays in the ledger and loses its effect on every node. Nobody else can
   cancel the record of another key (`--negate both` is the default here).
 
 [mcp.md](mcp.md#an-open-project) shows the setup of the agents. Two limits:
@@ -410,8 +413,8 @@ bits:
   the owner, but they stay in the ledger.
 - An error in a program refuses the record, so a program that is wrong locks writers out.
   Test it with a throwaway database.
-- `create-db` refuses rules that ask the owner for work, because a succession would fail.
-  Rules may keep the owner out of their own subspace, as `shared-writers` does.
+- `create-db` refuses a file with a variable that no entry has, and rules under which the
+  owner cannot write their own subspace free, because a succession would fail.
 
 ## Agents with their own keys
 
@@ -507,7 +510,8 @@ sameroot owner succeed --yes     # publish it
    Delegate it with `sameroot owner delegate <successor> <device>`.
 4. **Late writes.** Writes that reached the old database after the cut are listed by
    `sameroot late`; `sameroot late --resubmit` writes this device's own anew in the
-   successor. A key that has a newer entry there is skipped.
+   successor, also those in the shared subspace. A key that has a newer entry there is
+   skipped.
 5. **Collection.** After a 14-day read-only grace, `sameroot gc <old db>` deletes the old
    records and keeps a stub of about 1 KB: the genesis and the forward. Values no
    database refers to any more leave the blob store. A node that was offline for

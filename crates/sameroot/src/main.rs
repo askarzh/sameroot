@@ -98,9 +98,10 @@ owner (the owner key stays out of the node):
                                       agents/<own key hex>/ for a price; the owner
                                       may negate (default: --price 20 --negate both)
                                   --put-only refuses deletions and negations.
-                                  --price: each write of a key that the owner did not
-                                  delegate needs work, BITS leading zero bits (20:
-                                  less than a second, each bit doubles it);
+                                  --price: each write needs work, BITS leading zero
+                                  bits (20: less than a second, each bit doubles it).
+                                  Free: the owner and its delegates in the owner's
+                                  subspace;
                                   --price-above: the price of larger values.
                                   --rules: the access and validity programs from a
                                   JSON file (docs/operations.md).
@@ -270,13 +271,14 @@ fn hostname() -> Option<String> {
 fn print_entry(e: &Map) {
     let path = e.text("path").unwrap_or("?");
     let signer = short(e.text("signer").unwrap_or("?"), 8);
+    let id = short(e.text("id").unwrap_or("?"), 16);
     let subspace = e
         .text("subspace")
         .map(|s| &s[..8.min(s.len())])
         .unwrap_or("?");
     if e.flag("deleted") == Some(true) {
         println!(
-            "{path}\t(deleted)\tsubspace {subspace} · signer {signer} · ts {}",
+            "{path}\t(deleted)\tsubspace {subspace} · signer {signer} · ts {} · id {id}",
             e.uint("ts").unwrap_or(0)
         );
     } else {
@@ -289,7 +291,7 @@ fn print_entry(e: &Map) {
             })
             .unwrap_or_default();
         println!(
-            "{path}\t{value}\tsubspace {subspace} · signer {signer} · ts {}",
+            "{path}\t{value}\tsubspace {subspace} · signer {signer} · ts {} · id {id}",
             e.uint("ts").unwrap_or(0)
         );
     }
@@ -965,6 +967,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     r.uint("written").unwrap_or(0),
                     r.uint("skipped").unwrap_or(0)
                 );
+                for refused in r.list("refused").unwrap_or(&[]) {
+                    if let Value::Text(refused) = refused {
+                        println!("refused, still late: {refused}");
+                    }
+                }
                 return Ok(());
             }
             let r = rpc(with_db(request("late")))?;
@@ -1204,6 +1211,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 access,
                 validity,
                 void_work,
+                has_own_rules,
                 rule,
                 negate,
             } = create_db_options(options)?;
@@ -1219,9 +1227,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
             genesis.contract.validity = validity;
             genesis.limits.void_work = void_work;
             genesis.contract.resolution = Resolution { rule, negate };
-            check_owner_writes_free(&genesis)?;
             if let Some(m) = max_value {
                 genesis.limits.max_value = m;
+            }
+            if has_own_rules {
+                check_owner_writes_free(&genesis)?;
+            }
+            if let Some(warning) = dear_price_warning(&genesis) {
+                eprintln!("{warning}");
             }
             let genesis = genesis.sign(&owner);
             let db = genesis.id();
@@ -1323,6 +1336,7 @@ struct CreateDbOptions {
     access: Value,
     validity: Value,
     void_work: Option<u64>,
+    has_own_rules: bool,
     rule: Rule,
     negate: NegateRight,
 }
@@ -1374,6 +1388,13 @@ fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
         .unwrap_or_default();
     let access_name = values.get("--access").copied().unwrap_or("own-subspace");
     let is_open_project = access_name == "open-project";
+    if is_open_project && put_only {
+        return Err(
+            "--put-only refuses negations, so nobody could cancel a record of an open project: \
+             leave it out"
+                .into(),
+        );
+    }
     let (access, validity, void_work) = match values.get("--rules") {
         Some(file) => {
             let replaced = ["--access", "--writers", "--price", "--price-above"]
@@ -1417,6 +1438,7 @@ fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
         access,
         validity,
         void_work,
+        has_own_rules: values.contains_key("--rules"),
         rule,
         negate,
     })
@@ -1509,6 +1531,12 @@ fn programs_from_json(text: &str) -> Result<(Value, Value, Option<u64>), String>
     let checked = |name: &str, json: &Json| {
         let program = program(json).map_err(|e| format!("{name}: {e}"))?;
         sameroot_core::logic::check_program(&program).map_err(|e| format!("{name}: {e}"))?;
+        if let Some(variable) = unknown_variable(&program) {
+            return Err(format!(
+                "{name}: no entry has the variable {variable}: use one of {}",
+                sameroot_core::verify::ENTRY_INPUT_NAMES.join(", ")
+            ));
+        }
         Ok::<_, String>(program)
     };
     let access = checked(
@@ -1530,31 +1558,87 @@ fn programs_from_json(text: &str) -> Result<(Value, Value, Option<u64>), String>
     Ok((access, validity, void_work))
 }
 
-/// Refuses rules under which the owner cannot write their own subspace without work:
-/// the owner's tool signs the records of a succession, and it does no work.
+/// Refuses rules of a file under which the owner cannot write their own subspace
+/// without work: the owner's tool signs the records of a succession, and it does none.
 fn check_owner_writes_free(genesis: &Genesis) -> Result<(), String> {
     let owner = genesis.owner;
-    let sample = sameroot_core::Header {
-        db: Digest::ZERO,
-        subspace: Subspace::Owner(owner),
-        path: Path::from_strs(["notes", "sample"]),
-        op: Op::Put,
-        ts: genesis.created_at,
-        exp: None,
-        value_size: 1,
-        value_hash: Digest::ZERO,
-        target: None,
-        signer: owner,
-        cert: None,
-        work: 0,
-    };
-    match sameroot_core::required_work(genesis, &sample, &owner) {
-        Some(bits) if bits > 0 => Err(format!(
-            "these rules ask the owner for {bits} bits of work, so a succession would fail: \
-             let the owner write free, for example with {{\"==\": [{{\"var\": \"chainRoot\"}}, \
-             {{\"var\": \"owner\"}}]}}"
-        )),
-        _ => Ok(()),
+    let let_the_owner_write = "let the owner write free, for example with {\"==\": [{\"var\": \
+                               \"chainRoot\"}, {\"var\": \"owner\"}]}";
+    for path in [
+        ["notes", "sample"],
+        [sameroot_core::succession::GRANTS, "sample"],
+    ] {
+        for value_size in [1, genesis.limits.max_value] {
+            let sample = sameroot_core::Header {
+                db: Digest::ZERO,
+                subspace: Subspace::Owner(owner),
+                path: Path::from_strs(path),
+                op: Op::Put,
+                ts: genesis.created_at,
+                exp: None,
+                value_size,
+                value_hash: Digest::ZERO,
+                target: None,
+                signer: owner,
+                cert: None,
+                work: 0,
+            };
+            let write = format!("{} with {value_size} bytes", path.join("/"));
+            match sameroot_core::required_work(genesis, &sample, &owner) {
+                Some(0) => {}
+                Some(bits) => {
+                    return Err(format!(
+                        "these rules ask the owner for {bits} bits of work to write {write}, so \
+                         a succession would fail: {let_the_owner_write}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "these rules refuse the owner's own write of {write}, so a succession \
+                         would fail: {let_the_owner_write}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The most work that a node does for a write unless `SAMEROOT_MAX_WORK` is set.
+const DEFAULT_MAX_WORK: u32 = 26;
+
+/// A warning when nodes with the default settings refuse to pay for a stranger's
+/// smallest record.
+fn dear_price_warning(genesis: &Genesis) -> Option<String> {
+    let bits = genesis.limits.void_work?;
+    (bits > u64::from(DEFAULT_MAX_WORK)).then(|| {
+        format!(
+            "warning: {bits} bits is above the {DEFAULT_MAX_WORK} bits that a node does by \
+             default, so strangers must set SAMEROOT_MAX_WORK={bits} to write"
+        )
+    })
+}
+
+/// The first variable of a program that no entry has: a typing error, which would refuse
+/// every record.
+fn unknown_variable(program: &Value) -> Option<String> {
+    match program {
+        Value::Array(items) => items.iter().find_map(unknown_variable),
+        Value::Map(call) => call.iter().find_map(|(operator, arguments)| {
+            let name = match arguments {
+                Value::Array(items) => items.first(),
+                single => Some(single),
+            };
+            match (operator, name) {
+                ("var", Some(Value::Text(name)))
+                    if !sameroot_core::verify::ENTRY_INPUT_NAMES.contains(&name.as_str()) =>
+                {
+                    Some(name.clone())
+                }
+                _ => unknown_variable(arguments),
+            }
+        }),
+        _ => None,
     }
 }
 
@@ -1676,6 +1760,7 @@ mod tests {
             r#"{ "validity": true }"#,
             r#"{ "access": true, "acess": true }"#,
             r#"{ "access": true, "voidWork": 0 }"#,
+            r#"{ "access": { "==": [{ "var": "chainroot" }, { "var": "owner" }] } }"#,
             r#"{ "access": { "spend": [1, 2] } }"#,
             r#"{ "access": { "==": [1] } }"#,
             r#"{ "access": { "==": [1, -1] } }"#,
@@ -1705,6 +1790,21 @@ mod tests {
             check_owner_writes_free(&genesis)
                 .unwrap_err()
                 .contains("9 bits")
+        );
+        let (_, large_values_cost, _) = programs_from_json(
+            r#"{ "access": true, "validity": { "or": [
+                { "<=": [{ "var": "valueSize" }, 10] }, { ">=": [{ "var": "work" }, 9] }] } }"#,
+        )
+        .unwrap();
+        genesis.contract.validity = large_values_cost;
+        assert!(check_owner_writes_free(&genesis).is_err());
+        let (nobody_writes, always, _) = programs_from_json(r#"{ "access": false }"#).unwrap();
+        genesis.contract.access = nobody_writes;
+        genesis.contract.validity = always;
+        assert!(
+            check_owner_writes_free(&genesis)
+                .unwrap_err()
+                .contains("refuse the owner")
         );
     }
 
@@ -1747,6 +1847,7 @@ mod tests {
 
         for refused in [
             &["--acess", "owner-only"][..],
+            &["--access", "open-project", "--put-only"],
             &["--access=owner-only"],
             &["--access"],
             &["--access", "--put-only"],

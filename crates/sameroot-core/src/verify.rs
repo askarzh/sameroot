@@ -102,6 +102,24 @@ pub struct Accepted {
     pub owner: PublicKey,
 }
 
+/// The names of all inputs that [`entry_inputs`] can give to a program.
+pub const ENTRY_INPUT_NAMES: [&str; 14] = [
+    "work",
+    "kind",
+    "op",
+    "path",
+    "shared",
+    "subspaceOwner",
+    "signer",
+    "chainRoot",
+    "owner",
+    "ts",
+    "exp",
+    "valueSize",
+    "valueHash",
+    "target",
+];
+
 /// The inputs of the contract's programs for an entry (design 0003 §5.2). `work` is
 /// the number of leading zero bits of the entry id `id` (design 0004 §6).
 pub fn entry_inputs(genesis: &Genesis, h: &Header, id: &Digest, chain_root: &PublicKey) -> Inputs {

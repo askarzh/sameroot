@@ -191,11 +191,13 @@ memory key.
 A contributor joins the database and registers the server like this:
 
 ```bash
-claude mcp add --scope project project-memory -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
+claude mcp add --scope local project-memory -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
   -e SAMEROOT_SUBSPACE=shared -e SAMEROOT_ALLOW_PLAINTEXT=1 \
   -e SAMEROOT_MEMORY_KEY=none -- "$(command -v sameroot-mcp)"
 ```
 
+- `--scope local` registers the server for you in this repository only. Do not commit the
+  registration: it holds a path of your machine.
 - `SAMEROOT_MEMORY_KEY=none` keeps the key of your private memory out of the project.
   Without it, your records would be sealed and nobody else could read them.
 - `writer: "owner"` reads the records of the maintainers, `writer: "all"` in `memory_list`

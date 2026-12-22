@@ -244,7 +244,7 @@ fn an_open_project_takes_paid_records_of_strangers_and_its_owner_can_cancel_them
     assert!(message.contains("SAMEROOT_MAX_WORK=40"), "{message}");
 
     let mut cancel = request("negate");
-    cancel.insert("target", Value::Text(id));
+    cancel.insert("target", Value::Text(id[..16].to_owned()));
     maintainer.call(cancel);
     wait_for(
         "the cancelled record is gone on both nodes",

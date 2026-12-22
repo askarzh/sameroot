@@ -482,6 +482,13 @@ impl Ctx {
         if self.key.is_some() || self.allow_plaintext {
             return Ok(());
         }
+        if std::env::var("SAMEROOT_MEMORY_KEY").as_deref() == Ok("none") {
+            return Err(
+                "SAMEROOT_MEMORY_KEY=none writes values that are not encrypted: also set \
+                 SAMEROOT_ALLOW_PLAINTEXT=1 if everyone with the database id may read them"
+                    .into(),
+            );
+        }
         Err(format!(
             "no memory key at {}: values are encrypted before they enter the shared ledger. \
              If this memory is also on another machine, copy memory.key from there \
@@ -1632,6 +1639,13 @@ fn main() {
             return;
         }
         Some("keygen") => {
+            if std::env::var("SAMEROOT_MEMORY_KEY").as_deref() == Ok("none") {
+                eprintln!(
+                    "keygen: SAMEROOT_MEMORY_KEY=none means a memory without a key: unset it to \
+                     create one"
+                );
+                std::process::exit(1);
+            }
             let path = key_path();
             let forced = args.iter().any(|a| a == "--force");
             if !forced

@@ -173,6 +173,76 @@ fn install(node: &Daemon, cert: &SignedCert) {
     node.call(m);
 }
 
+/// A contributor of an open project that was offline at the succession writes its late
+/// records anew in the shared subspace of the successor, those of its agents too.
+#[test]
+fn a_contributor_resubmits_its_late_shared_records() {
+    let owner = SecretKey::from_seed([0x84; 32]);
+    let (mut a, mut c) = (Daemon::new(), Daemon::new());
+    a.start();
+    c.start();
+    let mut g = Genesis::new(
+        "project",
+        owner.public(),
+        logic::presets::open_project(),
+        now_ms() - 60_000,
+    );
+    g.contract.validity = logic::presets::priced(logic::presets::Price {
+        bits: 4,
+        above: None,
+    });
+    let g = g.sign(&owner);
+    let parent = g.id();
+    add_db(&a, &g, &delegate(&owner, parent, a.device()));
+    a.put("rules/style", b"short");
+    c.join(a.invite(&parent));
+    wait_for(
+        "the parent replicates",
+        30,
+        || c.get(&owner.public(), "rules/style").is_some(),
+        &[&a, &c],
+    );
+    c.stop();
+    let child = succeed(&a, &owner, &parent);
+
+    std::fs::remove_file(c.home.join("peers")).unwrap();
+    c.start();
+    let agent_path = format!("agents/{}/finding", agent_key(&c, &parent, "claude"));
+    let device_path = format!("agents/{}/finding", c.device().to_hex());
+    for (path, agent) in [(&agent_path, Some("claude")), (&device_path, None)] {
+        let mut m = request("put");
+        m.insert("db", Value::Text(parent.to_hex()))
+            .insert("exact", Value::Bool(true))
+            .insert("path", Value::Text(path.clone()))
+            .insert("value", Value::Bytes(b"found late".to_vec()))
+            .insert("shared", Value::Bool(true))
+            .insert_opt("agent", agent.map(|name| Value::Text(name.into())));
+        c.call(m);
+    }
+    join_exact(&c, &a, &parent);
+    wait_for(
+        "C follows the successor",
+        60,
+        || db_status(&c, &parent).is_some_and(|d| d.flag("followed") == Some(true)),
+        &[&a, &c],
+    );
+    assert_eq!(c.call(request("late.resubmit")).uint("written"), Some(2));
+    for path in [&agent_path, &device_path] {
+        wait_for(
+            "A has the late record in the successor",
+            30,
+            || {
+                let mut m = request("get");
+                m.insert("db", Value::Text(child.to_hex()))
+                    .insert("path", Value::Text(path.clone()))
+                    .insert("subspace", Value::Text("shared".into()));
+                matches!(a.call(m).get("entry"), Some(Value::Map(_)))
+            },
+            &[&a, &c],
+        );
+    }
+}
+
 #[test]
 fn a_database_is_succeeded_followed_and_collected() {
     let owner = SecretKey::from_seed([0x81; 32]);
