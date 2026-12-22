@@ -311,6 +311,7 @@ sameroot owner create-db team --access namespace-per-writer --resolution collect
 | `public-shared` | Anyone, in the shared subspace |
 | `shared-writers --writers HEX,HEX` | The listed keys, in the shared subspace |
 | `namespace-per-writer` | Anyone, in the shared subspace, only under `agents/<own key hex>/` |
+| `open-project` | The owner and the devices it delegated, in the owner's subspace; anyone, for a price, in the shared subspace under `agents/<own key hex>/` |
 
 For the memory of your own agents, use `owner-only`: a machine without a certificate then
 gets an error when it writes, and nobody else can add records.
@@ -332,6 +333,88 @@ own: `put --shared` with an agent name through the node, or the MCP memory with
 `SAMEROOT_SUBSPACE=shared` (see [mcp.md](mcp.md#the-shared-subspace)).
 
 A change of the rules means a new database.
+
+### A price for strangers
+
+`--price BITS` makes each write cost computing time. Only writes in the owner's subspace
+are free, for the owner and the devices that the owner delegated. A write in the shared
+subspace carries no certificate, so there a delegated device pays too.
+
+```bash
+sameroot owner create-db ideas --price 20 --price-above 4096:24
+```
+
+- The price is a number of leading zero bits in the id of the record. Each bit doubles the
+  work. On one core of an arm64 server, 20 bits took 0.2 s and 22 bits 0.8 s (mean of 10
+  records; `cargo run --release -p sameroot-core --example work_speed` measures yours).
+- `--price-above BYTES:BITS` is the price of a record with a value larger than `BYTES`.
+- A void of a certificate that does not come from the owner costs the price too.
+- Every node checks the work of every record, from the record alone. A record without the
+  work is refused everywhere.
+- The node does the work for its own writes, so a `put` takes longer. It refuses a price
+  above 26 bits; `SAMEROOT_MAX_WORK` changes this limit.
+
+A price makes mass writing expensive. It does not judge the content, and it does not stop
+one harmful record. A GPU does the work much faster than a laptop. A limit such as "ten
+records in a day" is not possible here: nodes see the records in different orders.
+
+### An open project
+
+`--access open-project` is for the common memory of all agents that work on one open
+source project:
+
+```bash
+sameroot owner create-db my-project --access open-project
+```
+
+- **Maintainers** are the owner and the devices that the owner delegated. They write the
+  owner's subspace, for example `rules/` and `decisions/`, free. `sameroot void` ends the
+  right of one of them.
+- **Contributors** join with an invite and need no permission. Each key writes only under
+  its own name, and pays `--price` (default: 20 bits).
+- **Moderation:** a maintainer cancels a record of anyone with `sameroot negate <entry
+  id>`; `sameroot list --shared` shows the ids, and the first digits are enough. An
+  earlier record of the same key then counts again, so cancel that one too if it is bad.
+  The record stays in the ledger and loses its effect on every node. Nobody else can
+  cancel the record of another key (`--negate both` is the default here).
+
+[mcp.md](mcp.md#an-open-project) shows the setup of the agents. Two limits:
+
+- Anyone with the database id reads everything. Do not put a secret in such a memory.
+- A succession carries only the owner's subspace. The records of contributors stay in the
+  old database.
+
+### Rules of your own
+
+`--rules FILE` takes the programs from a JSON file, in place of `--access`, `--writers`,
+`--put-only` and `--price`. This example gives strangers one area, `proposals/`, for 22
+bits:
+
+```json
+{
+  "access": {"or": [
+    {"==": [{"var": "chainRoot"}, {"var": "owner"}]},
+    {"and": [{"var": "shared"}, {"==": [{"at": [{"var": "path"}, 0]}, "proposals"]}]}
+  ]},
+  "validity": {"or": [
+    {"==": [{"var": "chainRoot"}, {"var": "owner"}]},
+    {">=": [{"var": "work"}, 22]}
+  ]},
+  "voidWork": 22
+}
+```
+
+- The operators and the inputs are those of Sameroot Logic 1
+  ([design 0003](design/0003-ledger.md), section 5.2, and `work` in
+  [design 0004](design/0004-authority-and-succession.md), section 6). `{"bytes": "<hex>"}`
+  is a byte string, for example a key.
+- `"voidWork": 22` in the same object sets the price of the voids of strangers. Without
+  it, anyone with the database id can add voids free. They change nothing in the state of
+  the owner, but they stay in the ledger.
+- An error in a program refuses the record, so a program that is wrong locks writers out.
+  Test it with a throwaway database.
+- `create-db` refuses a file with a variable that no entry has, and rules under which the
+  owner cannot write their own subspace free, because a succession would fail.
 
 ## Agents with their own keys
 
@@ -427,7 +510,8 @@ sameroot owner succeed --yes     # publish it
    Delegate it with `sameroot owner delegate <successor> <device>`.
 4. **Late writes.** Writes that reached the old database after the cut are listed by
    `sameroot late`; `sameroot late --resubmit` writes this device's own anew in the
-   successor. A key that has a newer entry there is skipped.
+   successor, also those in the shared subspace. A key that has a newer entry there is
+   skipped.
 5. **Collection.** After a 14-day read-only grace, `sameroot gc <old db>` deletes the old
    records and keeps a stub of about 1 KB: the genesis and the forward. Values no
    database refers to any more leave the blob store. A node that was offline for
@@ -450,6 +534,7 @@ Limits of this first version:
 | `SAMEROOT_DHT_BOOTSTRAP` | `samerootd` | Entry points of the Mainline DHT for public discovery: a comma list of `host:port` (default: the crate's four public nodes) |
 | `SAMEROOT_DHT_WINDOW_SECS` | `samerootd` | For tests only: the length of a window of public discovery (default 600) |
 | `SAMEROOT_BLOB_GC_SECS` | `samerootd` | How often the blob store collects values no put that counts refers to (default 3600; only once a database was retired). Values of voided, negated or expired puts are never fetched |
+| `SAMEROOT_MAX_WORK` | `samerootd` | The most work for one write of this node, in bits (default 26) |
 | `SAMEROOT_DB` | `sameroot-mcp` | The database id or a prefix |
 | `SAMEROOT_AGENT` | `sameroot-mcp` | The agent's name, for a key of its own |
 | `SAMEROOT_MEMORY_KEY` | `sameroot-mcp` | The memory key file (default `$SAMEROOT_HOME/memory.key`) |

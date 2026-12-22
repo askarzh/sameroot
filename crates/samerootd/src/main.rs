@@ -63,7 +63,7 @@ use sameroot_core::succession;
 use sameroot_core::{
     Area, Cert, Digest, Header, Keep, Op, Path, PublicKey, ReadProof, SecretKey, SignedCert,
     SignedEntry, SignedForward, SignedGenesis, SignedVoid, Subspace, Void, VoidTarget, now_ms,
-    value_hash,
+    required_work, value_hash,
 };
 use sameroot_rpc::{Fields, Invite, JoinInvite, err, ok};
 use sameroot_store::{Outcome, Store};
@@ -119,6 +119,10 @@ const BLOB_GC: Duration = Duration::from_secs(3600);
 /// How long a node waits for a successor to catch up with a peer before following
 /// it anyway.
 const FOLLOW_WAIT: Duration = Duration::from_secs(120);
+
+/// The most work that this node does for one write of its own, in leading zero bits of the
+/// entry id (`SAMEROOT_MAX_WORK` overrides it). Each bit more doubles the time.
+const MAX_WORK: u32 = 26;
 
 /// How long an agent's certificate lasts.
 const AGENT_LIFETIME: u64 = 30 * 24 * 3600 * 1000;
@@ -213,6 +217,50 @@ fn load_or_create_key(path: &FsPath) -> std::io::Result<[u8; 32]> {
     f.write_all(&seed)?;
     f.sync_all()?;
     Ok(seed)
+}
+
+fn max_work() -> u32 {
+    std::env::var("SAMEROOT_MAX_WORK")
+        .ok()
+        .and_then(|bits| bits.parse().ok())
+        .unwrap_or(MAX_WORK)
+}
+
+/// Asks the search to stop when the write that waits for it is gone.
+struct StopWhenDropped(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopWhenDropped {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `header` with the work of `needed` leading zero bits, done outside the async
+/// threads. More than `most` bits is an error.
+async fn work_for_write<T: Send + 'static>(
+    mut record: T,
+    search_work: fn(&mut T, u32, &dyn Fn() -> bool) -> bool,
+    needed: u32,
+    most: u32,
+) -> Result<T, String> {
+    if needed > most {
+        return Err(format!(
+            "the rules of this database ask for {needed} bits of work for this write, and this \
+             node does at most {most}: set SAMEROOT_MAX_WORK={needed} to allow it (each bit \
+             doubles the time)"
+        ));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_when_dropped = StopWhenDropped(stop.clone());
+    tokio::task::spawn_blocking(move || {
+        search_work(&mut record, needed, &|| {
+            stop.load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .then_some(record)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "the work for this write was stopped".to_owned())
 }
 
 /// The nearest voided certificate above `cert` in its chain, if there is one: the void
@@ -335,6 +383,15 @@ fn protect(
             ProtectOutcome::Continue
         })
     })
+}
+
+/// What [`Node::resubmit_late`] did.
+#[derive(Default)]
+struct Resubmitted {
+    written: u64,
+    skipped: u64,
+    /// Path and reason of each entry that the successor refused.
+    refused: Vec<String>,
 }
 
 /// A late entry of a succeeded database (design 0004 §8.3 step 3).
@@ -1538,6 +1595,14 @@ impl Node {
         Ok(SecretKey::from_seed(seed))
     }
 
+    fn shared_writer(&self, db: &Digest, agent: Option<&str>) -> Result<Writer, String> {
+        Ok(Writer {
+            key: self.shared_key(db, agent)?,
+            subspace: Subspace::Shared,
+            chain: Vec::new(),
+        })
+    }
+
     /// Writes in the shared subspace, signed by [`Node::shared_key`] with no
     /// certificate.
     async fn write_shared(
@@ -1548,13 +1613,16 @@ impl Node {
         value: Option<&[u8]>,
         agent: Option<&str>,
     ) -> Result<SignedEntry, String> {
-        let shared_writer = Writer {
-            key: self.shared_key(&db, agent)?,
-            subspace: Subspace::Shared,
-            chain: Vec::new(),
-        };
-        self.write_signed_by(shared_writer, db, path, op, value, None, None)
-            .await
+        self.write_signed_by(
+            self.shared_writer(&db, agent)?,
+            db,
+            path,
+            op,
+            value,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Who signs a write: the device, or one of its agents with a key and a
@@ -1736,7 +1804,7 @@ impl Node {
             (_, Some(cur)) if cur < horizon => now.max(cur + 1),
             _ => now,
         };
-        let header = Header {
+        let mut header = Header {
             db,
             subspace,
             path,
@@ -1755,6 +1823,11 @@ impl Node {
             cert: cert.as_ref().map(|c| c.id()),
             work: 0,
         };
+        let chain_root = w.chain.last().map_or(header.signer, |c| c.cert.issuer);
+        let needed_work = required_work(&genesis.genesis, &header, &chain_root).unwrap_or(0);
+        if needed_work > 0 {
+            header = work_for_write(header, Header::search_work, needed_work, max_work()).await?;
+        }
         let entry = header.sign(&w.key);
         // The value first, committed: a peer that gets the record can fetch the value
         // at once, and a crash can't leave the ledger pointing at a lost value (the
@@ -2041,6 +2114,53 @@ impl Node {
         }
     }
 
+    /// The id of the entry that `text` names: the 64 hex digits of an id, or its first
+    /// digits, at least 8.
+    fn entry_id(&self, db: &Digest, text: &str) -> Result<Digest, String> {
+        if let Some(id) = Digest::from_hex(text) {
+            return Ok(id);
+        }
+        if text.len() < 8 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "{text} is not an entry id: give at least its first 8 hex digits (`sameroot \
+                 list` and `sameroot get` show them)"
+            ));
+        }
+        let start = text.to_ascii_lowercase();
+        let found: Vec<Digest> = self
+            .store()
+            .entries_seen(db)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|(entry, _)| entry.id())
+            .filter(|id| id.to_hex().starts_with(&start))
+            .collect();
+        match found.as_slice() {
+            [one] => Ok(*one),
+            [] => Err(format!("no entry of this database starts with {text}")),
+            _ => Err(format!(
+                "several entries start with {text}: give more digits"
+            )),
+        }
+    }
+
+    /// The agents of this device by their keys for the shared subspace of `db`
+    /// ([`Node::shared_key`]).
+    fn agents_with_shared_keys(&self, db: &Digest) -> HashMap<PublicKey, String> {
+        let origin = self.origin(db).unwrap_or(*db);
+        std::fs::read_dir(self.home.join("agents").join(origin.to_hex()))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|file| {
+                let name = file.file_name().into_string().ok()?;
+                let agent = name.strip_suffix(".shared.key")?.to_owned();
+                let key = self.shared_key(db, Some(&agent)).ok()?;
+                Some((key.public(), agent))
+            })
+            .collect()
+    }
+
     /// The late entries of a succeeded database: admitted after this node saw the
     /// forward, or dated after the cut.
     fn late_entries(&self, db: &Digest) -> Result<Vec<Late>, String> {
@@ -2050,6 +2170,7 @@ impl Node {
             .expect("pinned")
             .get(db)
             .ok_or("this database wasn't succeeded")?;
+        let shared_agents = self.agents_with_shared_keys(db);
         let store = self.store();
         let forwards = store.forwards(db).map_err(|e| e.to_string())?;
         let fwd = forwards
@@ -2085,7 +2206,11 @@ impl Node {
                 seen.is_some_and(|t| t > seen_forward) || as_of.is_some_and(|a| e.header.ts > a)
             })
             .map(|(entry, _)| {
-                let agent = entry.header.cert.and_then(|c| agents.get(&c).cloned());
+                let agent = match (entry.header.subspace, entry.header.cert) {
+                    (Subspace::Shared, _) => shared_agents.get(&entry.header.signer).cloned(),
+                    (_, Some(cert)) => agents.get(&cert).cloned(),
+                    _ => None,
+                };
                 Late {
                     own: entry.header.signer == me || agent.is_some(),
                     done: done.contains(&entry.id().to_hex()),
@@ -2100,8 +2225,9 @@ impl Node {
     /// entries (never a replay of the old ones), oldest first and keeping their
     /// times. Skipped: entries that no longer count in the parent (superseded,
     /// negated, voided), keys where the successor has one as new or newer, and
-    /// negations (their targets are the parent's). Returns `(written, skipped)`.
-    async fn resubmit_late(&self, db: &Digest) -> Result<(u64, u64), String> {
+    /// negations (their targets are the parent's). A refused entry stays late and does
+    /// not stop the others.
+    async fn resubmit_late(&self, db: &Digest) -> Result<Resubmitted, String> {
         let child = *self
             .followed
             .lock()
@@ -2135,12 +2261,14 @@ impl Node {
                 .created_at;
             (counts, created)
         };
-        let (subspace, _) = self.write_identity(&child)?;
-        let (mut written, mut skipped) = (0, 0);
+        let (own_subspace, _) = self.write_identity(&child)?;
+        let mut result = Resubmitted::default();
         for l in late {
             let h = &l.entry.header;
             // Its own time, unless that falls before the successor (the floor rule).
             let at = (h.ts >= child_created).then_some(h.ts);
+            let is_shared = matches!(h.subspace, Subspace::Shared);
+            let subspace = if is_shared { h.subspace } else { own_subspace };
             let newer = !counts.contains(&l.entry.id()) || {
                 let store = self.store();
                 match store
@@ -2155,45 +2283,52 @@ impl Node {
                     _ => false,
                 }
             };
-            let outcome = match h.op {
-                Op::Negate => None,
-                _ if newer => None,
-                Op::Put => match self.values.get(h.value_hash).await {
-                    Ok(Some(v)) => Some(
-                        self.write_entry(
-                            child,
-                            h.path.clone(),
-                            Op::Put,
-                            Some(&v),
-                            None,
-                            l.agent.as_deref(),
-                            at,
-                        )
-                        .await?,
-                    ),
+            let value = match h.op {
+                Op::Put if !newer => match self.values.get(h.value_hash).await {
+                    Ok(Some(value)) => Some(value),
                     // The value isn't here (yet): try again later.
                     _ => continue,
                 },
-                Op::Delete => Some(
-                    self.write_entry(
-                        child,
-                        h.path.clone(),
-                        Op::Delete,
-                        None,
-                        None,
-                        l.agent.as_deref(),
-                        at,
-                    )
-                    .await?,
-                ),
+                _ => None,
+            };
+            let outcome = if newer || h.op == Op::Negate {
+                None
+            } else {
+                let writer = if is_shared {
+                    self.shared_writer(&child, l.agent.as_deref())
+                } else {
+                    self.writer(&child, l.agent.as_deref())
+                };
+                let written = match writer {
+                    Ok(writer) => {
+                        self.write_signed_by(
+                            writer,
+                            child,
+                            h.path.clone(),
+                            h.op,
+                            value.as_deref(),
+                            None,
+                            at,
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                match written {
+                    Ok(entry) => Some(entry),
+                    Err(e) => {
+                        result.refused.push(format!("{}: {e}", h.path.display()));
+                        continue;
+                    }
+                }
             };
             let mark = match &outcome {
                 Some(e) => {
-                    written += 1;
+                    result.written += 1;
                     e.id().to_hex()
                 }
                 None => {
-                    skipped += 1;
+                    result.skipped += 1;
                     "skipped".to_owned()
                 }
             };
@@ -2205,7 +2340,7 @@ impl Node {
             )
             .map_err(|e| e.to_string())?;
         }
-        Ok((written, skipped))
+        Ok(result)
     }
 
     /// What a void of `cert` would keep and drop: entries under it are kept when this
@@ -2231,6 +2366,23 @@ impl Node {
         }
         keep.sort();
         Ok((keep, dropped))
+    }
+
+    /// The key that issued the first certificate of `cert`'s chain, if this node holds
+    /// the chain: a void under the owner's authority needs no work.
+    fn certificate_root(&self, db: &Digest, cert: &Digest) -> Result<Option<PublicKey>, String> {
+        let certs = self.store().certs(db).map_err(|e| e.to_string())?;
+        let mut id = *cert;
+        for _ in 0..certs.len() {
+            let Some(link) = certs.iter().find(|c| c.id() == id) else {
+                return Ok(None);
+            };
+            match link.cert.parent {
+                None => return Ok(Some(link.cert.issuer)),
+                Some(parent) => id = parent,
+            }
+        }
+        Ok(None)
     }
 
     /// Admits a void with its keep list and sends it to the database's peers.
@@ -2440,10 +2592,15 @@ impl Node {
                         .insert(
                             "rules",
                             Value::Text(format!(
-                                "{} · {} · negate {}",
+                                "{} · {} · negate {}{}",
                                 sameroot_core::logic::presets::describe(&g.genesis.contract.access),
                                 g.genesis.contract.resolution.rule.name(),
-                                g.genesis.contract.resolution.negate.name()
+                                g.genesis.contract.resolution.negate.name(),
+                                sameroot_core::logic::presets::describe_validity(
+                                    &g.genesis.contract.validity
+                                )
+                                .map(|text| format!(" · {text}"))
+                                .unwrap_or_default()
                             )),
                         )
                         .insert("records", Value::Uint(count as u64))
@@ -2647,8 +2804,7 @@ impl Node {
             }
             "negate" => {
                 let db = self.resolve_db(&req)?;
-                let target = Digest::from_hex(req.text("target").ok_or("target missing")?)
-                    .ok_or("bad target id")?;
+                let target = self.entry_id(&db, req.text("target").ok_or("target missing")?)?;
                 let path = self
                     .store()
                     .entry(&db, &target)
@@ -2870,9 +3026,10 @@ impl Node {
                     .map_err(|e| e.to_string())?
                     .ok_or("unknown database")?;
                 if let Some(bits) = genesis.genesis.limits.void_work
-                    && genesis.genesis.owner != self.device.public()
+                    && self.certificate_root(&db, &cert)? != Some(genesis.genesis.owner)
                 {
-                    void.mine(bits.min(32) as u32);
+                    let bits = u32::try_from(bits).unwrap_or(u32::MAX);
+                    void = work_for_write(void, Void::search_work, bits, max_work()).await?;
                 }
                 let signed = void.sign(&self.device);
                 let id = self.add_void(&signed, keep.as_deref())?;
@@ -3087,9 +3244,13 @@ impl Node {
             }
             "late.resubmit" => {
                 let db = self.late_parent(&req)?;
-                let (written, skipped) = self.resubmit_late(&db).await?;
-                out.insert("written", Value::Uint(written))
-                    .insert("skipped", Value::Uint(skipped));
+                let result = self.resubmit_late(&db).await?;
+                out.insert("written", Value::Uint(result.written))
+                    .insert("skipped", Value::Uint(result.skipped))
+                    .insert(
+                        "refused",
+                        Value::Array(result.refused.into_iter().map(Value::Text).collect()),
+                    );
             }
             "gc" => {
                 // Design 0004 §8.3 step 4. Named explicitly: it deletes records.

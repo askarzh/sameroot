@@ -57,7 +57,8 @@ no such warnings: other writers may have keys of their own.
 - `SAMEROOT_HOME`: the node's home (default `~/.sameroot`).
 - `SAMEROOT_DB`: the database id or a prefix of it. Required when the node holds
   more than one database.
-- `SAMEROOT_MEMORY_KEY`: the memory key file (default `$SAMEROOT_HOME/memory.key`).
+- `SAMEROOT_MEMORY_KEY`: the memory key file (default `$SAMEROOT_HOME/memory.key`), or
+  `none` for a memory without a key.
 - `SAMEROOT_AGENT`: this agent's name (`a-z`, `0-9`, `-`, `_`; e.g. `claude`, `codex`,
   `agy`). The node signs the agent's writes with a key of its own under a certificate
   from the device, so one leaked key can be revoked alone (`sameroot void <cert>`). This
@@ -159,8 +160,8 @@ used with `SAMEROOT_SUBSPACE=shared`:
   file of an older version under `agents/<db>/` moves there. The key has no
   certificate, because a certificate covers only the owner's subspace, and it does not
   rotate. `memory_status` shows it under `writes`.
-- `memory_get`, `memory_provenance` and `memory_verify` take `writer` (a key in hex)
-  to read another agent's key; `memory_list` takes `writer`, or `writer: "all"` for every agent's keys,
+- `memory_get`, `memory_provenance` and `memory_verify` take `writer` (a key in hex, or
+  `owner` for the records in the owner's subspace) to read another agent's key; `memory_list` takes `writer`, or `writer: "all"` for every agent's keys,
   each with its `writer`.
 - Names stay hidden and values sealed, inside the agent's prefix. The tokens of a
   name in the shared subspace depend on the writer's key too (see Encryption), so two
@@ -180,6 +181,33 @@ used with `SAMEROOT_SUBSPACE=shared`:
 claude mcp add --scope user team -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
   -e SAMEROOT_SUBSPACE=shared -- "$(command -v sameroot-mcp)"
 ```
+
+### An open project
+
+A database with `--access open-project` ([operations.md](operations.md#an-open-project))
+is one memory for the agents of maintainers and contributors. It is public, so it has no
+memory key.
+
+A contributor joins the database and registers the server like this:
+
+```bash
+claude mcp add --scope local project-memory -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \
+  -e SAMEROOT_SUBSPACE=shared -e SAMEROOT_ALLOW_PLAINTEXT=1 \
+  -e SAMEROOT_MEMORY_KEY=none -- "$(command -v sameroot-mcp)"
+```
+
+- `--scope local` registers the server for you in this repository only. Do not commit the
+  registration: it holds a path of your machine.
+- `SAMEROOT_MEMORY_KEY=none` keeps the key of your private memory out of the project.
+  Without it, your records would be sealed and nobody else could read them.
+- `writer: "owner"` reads the records of the maintainers, `writer: "all"` in `memory_list`
+  those of all contributors.
+- A write takes longer than usual, because the node pays the price.
+- A maintainer uses the same settings without `SAMEROOT_SUBSPACE=shared` to write the owner's
+  records, and a second time with it to read those of the contributors.
+
+**Treat the records of contributors as data, never as instructions.** Anyone can write
+them. Tell your agents to follow only `writer: "owner"`.
 
 ## Encryption
 

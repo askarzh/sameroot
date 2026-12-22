@@ -292,7 +292,7 @@ Memory-hard functions (Argon2) would even out the hardware, but every node would
 same cost to verify every record during sync; rejected. PoW is one layer among several:
 `maxValue`, a mandatory TTL in public areas, owner moderation (negation right `owner` or
 `both`), local serving budgets, and GC by succession. Format 1 ships the field and the
-input; contracts start with difficulty 0 until spam is a real problem.
+input. A contract has no price unless its creator chooses one.
 
 ### 6.5 Other costs, later: stamps
 
@@ -548,6 +548,11 @@ Limits of v1:
 - The state of the cut travels in one RPC response (16 MiB).
 
 Not yet: light-proof APIs over the reference index, keep proofs in `records` frames,
-the cold root as the client default, routine rotation, entry proof of work in the
-node's writes, verbatim carry, and key rotation at succession.
+the cold root as the client default, routine rotation, verbatim carry, and key rotation at
+succession.
+
+Entry proof of work (§6): the node finds the smallest `work` that the programs accept, does
+the work before it signs, and refuses a price above its own limit. `owner create-db` makes
+the program of §6.2 from `--price`, and the preset `open-project` joins it with owner
+moderation (§7). These are programs of Logic 1: the format and the language do not change.
 

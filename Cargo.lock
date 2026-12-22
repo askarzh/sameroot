@@ -3104,6 +3104,7 @@ dependencies = [
  "sameroot-core",
  "sameroot-rpc",
  "sameroot-seal",
+ "serde_json",
 ]
 
 [[package]]

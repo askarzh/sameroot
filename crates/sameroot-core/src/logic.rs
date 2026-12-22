@@ -409,6 +409,106 @@ pub mod presets {
         var("shared")
     }
 
+    /// `open-project`: the owner and the devices that it delegated write the owner's
+    /// subspace; anyone writes the shared subspace under `agents/<own key hex>/`.
+    pub fn open_project() -> Value {
+        op(
+            "or",
+            vec![
+                op(
+                    "and",
+                    vec![
+                        op("!", vec![var("shared")]),
+                        op("==", vec![var("subspaceOwner"), var("owner")]),
+                        owner_only(),
+                    ],
+                ),
+                namespace_per_writer(),
+            ],
+        )
+    }
+
+    /// What a write costs a key that the owner did not delegate, in leading zero bits of
+    /// the entry id.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Price {
+        /// The price of each record.
+        pub bits: u64,
+        /// The price of a record with a larger value: the largest value in bytes that
+        /// has the normal price, and the price above it.
+        pub above: Option<(u64, u64)>,
+    }
+
+    /// `price`, as a `validity` program: the owner and the devices that it delegated
+    /// write free; every other record needs work.
+    pub fn priced(price: Price) -> Value {
+        let needs = |bits: u64| op(">=", vec![var("work"), Value::Uint(bits)]);
+        let stranger_pays = match price.above {
+            None => needs(price.bits),
+            Some((bytes, bits)) => op(
+                "if",
+                vec![
+                    op(
+                        "<=",
+                        vec![
+                            op("var", vec![Value::Text("valueSize".into()), Value::Uint(0)]),
+                            Value::Uint(bytes),
+                        ],
+                    ),
+                    needs(price.bits),
+                    needs(bits),
+                ],
+            ),
+        };
+        op("or", vec![owner_only(), stranger_pays])
+    }
+
+    /// The text for a `validity` program: none for the default, the price of
+    /// [`priced`], and `custom validity` for any other program.
+    pub fn describe_validity(validity: &Value) -> Option<String> {
+        if *validity == always() {
+            return None;
+        }
+        let Some(price) = price_of(validity) else {
+            return Some("custom validity".to_owned());
+        };
+        Some(match price.above {
+            None => format!("price {} bits", price.bits),
+            Some((bytes, bits)) => {
+                format!("price {} bits, {bits} above {bytes} bytes", price.bits)
+            }
+        })
+    }
+
+    fn price_of(validity: &Value) -> Option<Price> {
+        fn numbers(program: &Value, found: &mut Vec<u64>) {
+            match program {
+                Value::Uint(n) => found.push(*n),
+                Value::Array(items) => items.iter().for_each(|item| numbers(item, found)),
+                Value::Map(m) => {
+                    if let Ok((_, args)) = call(m) {
+                        numbers(args, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        numbers(validity, &mut found);
+        let price = match found.as_slice() {
+            [bits] => Price {
+                bits: *bits,
+                above: None,
+            },
+            [_, bytes, bits, bits_above] => Price {
+                bits: *bits,
+                above: Some((*bytes, *bits_above)),
+            },
+            _ => return None,
+        };
+        (priced(price) == *validity).then_some(price)
+    }
+
     /// `put-only`: `access` restricted to puts.
     pub fn put_only(access: Value) -> Value {
         op(
@@ -429,6 +529,7 @@ pub mod presets {
             ("owner-only", owner_only()),
             ("public-shared", public_shared()),
             ("namespace-per-writer", namespace_per_writer()),
+            ("open-project", open_project()),
         ];
         if let Some((name, _)) = named.iter().find(|(_, program)| program == access) {
             return (*name).to_owned();
@@ -510,6 +611,45 @@ mod tests {
     use super::presets::*;
     use super::*;
     use crate::identity::PublicKey;
+
+    #[test]
+    fn a_price_is_described_and_asked_only_of_strangers() {
+        let flat = Price {
+            bits: 20,
+            above: None,
+        };
+        let stepped = Price {
+            bits: 20,
+            above: Some((4096, 24)),
+        };
+        assert_eq!(describe_validity(&always()), None);
+        assert_eq!(describe_validity(&priced(flat)).unwrap(), "price 20 bits");
+        assert_eq!(
+            describe_validity(&priced(stepped)).unwrap(),
+            "price 20 bits, 24 above 4096 bytes"
+        );
+        assert_eq!(describe_validity(&owner_only()).unwrap(), "custom validity");
+        assert_eq!(describe(&open_project()), "open-project");
+        check_program(&priced(stepped)).unwrap();
+        check_program(&open_project()).unwrap();
+        let accepted = |root: u8, work: u64, size: Option<u64>| {
+            let mut i = Inputs::new();
+            i.insert("owner", V::Bytes(vec![9; 32]));
+            i.insert("chainRoot", V::Bytes(vec![root; 32]));
+            i.insert("work", V::Uint(work));
+            if let Some(size) = size {
+                i.insert("valueSize", V::Uint(size));
+            }
+            run(&priced(stepped), &i)
+        };
+        assert!(accepted(9, 0, Some(1 << 20)), "the owner writes free");
+        assert!(!accepted(1, 19, Some(10)));
+        assert!(accepted(1, 20, Some(4096)));
+        assert!(!accepted(1, 23, Some(4097)));
+        assert!(accepted(1, 24, Some(4097)));
+        assert!(!accepted(1, 19, None), "a deletion has the normal price");
+        assert!(accepted(1, 20, None));
+    }
 
     #[test]
     fn each_preset_has_a_name() {

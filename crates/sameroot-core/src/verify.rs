@@ -102,6 +102,24 @@ pub struct Accepted {
     pub owner: PublicKey,
 }
 
+/// The names of all inputs that [`entry_inputs`] can give to a program.
+pub const ENTRY_INPUT_NAMES: [&str; 14] = [
+    "work",
+    "kind",
+    "op",
+    "path",
+    "shared",
+    "subspaceOwner",
+    "signer",
+    "chainRoot",
+    "owner",
+    "ts",
+    "exp",
+    "valueSize",
+    "valueHash",
+    "target",
+];
+
 /// The inputs of the contract's programs for an entry (design 0003 §5.2). `work` is
 /// the number of leading zero bits of the entry id `id` (design 0004 §6).
 pub fn entry_inputs(genesis: &Genesis, h: &Header, id: &Digest, chain_root: &PublicKey) -> Inputs {
@@ -142,6 +160,19 @@ pub fn entry_inputs(genesis: &Genesis, h: &Header, id: &Digest, chain_root: &Pub
         i.insert("target", V::Bytes(t.0.to_vec()));
     }
     i
+}
+
+/// The fewest leading zero bits of the entry id with which the rules of the database
+/// accept the entry `h`, written under the authority of `chain_root`. None when the rules
+/// refuse it with any work. More work than the result is accepted too, unless a custom
+/// program asks for an exact number.
+pub fn required_work(genesis: &Genesis, h: &Header, chain_root: &PublicKey) -> Option<u32> {
+    let mut inputs = entry_inputs(genesis, h, &h.id(), chain_root);
+    (0..=256).find(|bits| {
+        inputs.insert("work", V::Uint(u64::from(*bits)));
+        logic::run(&genesis.contract.access, &inputs)
+            && logic::run(&genesis.contract.validity, &inputs)
+    })
 }
 
 /// Admission of an entry. `db` must be `genesis.id()`; callers cache it. `lookup`
@@ -544,6 +575,10 @@ mod tests {
         mined.mine(8);
         let mined = mined.sign(&w.device);
         assert!(verify_void(&g, &gdb, &mined, &lookup, None).is_ok());
+        let mut searched = plain.void;
+        assert!(searched.search_work(12, &|| false));
+        assert!(work_bits(&searched.id()) >= 12);
+        assert!(verify_void(&g, &gdb, &searched.sign(&w.device), &lookup, None).is_ok());
     }
 
     #[test]

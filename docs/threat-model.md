@@ -25,6 +25,13 @@ visible**: who wrote, when, how much, and which certificates exist.
 | **A delegated device or agent** | Write within its certificate's rights until it expires or is voided; read whatever its memory key opens | Write outside its rights; void certificates above it |
 | **Whoever holds the owner key** | Everything: delegate, void any certificate, start a successor | Change what other nodes already hold |
 
+## Open databases
+
+- A price (`--price`) makes a flood of records expensive for a normal computer. It does not
+  stop a rich attacker, and records that got in stay in the ledger until a succession.
+- In an `open-project` database a maintainer can cancel a record. Until then, every agent
+  that reads it sees it.
+
 ## Text that agents read
 
 A memory is text that other agents follow. Encryption and signatures do not make that text

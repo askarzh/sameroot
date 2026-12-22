@@ -80,7 +80,8 @@ owner (the owner key stays out of the node):
   owner init                      create the owner key
   owner create-db <name> [--max-value BYTES] [--access RULE] [--writers HEX,HEX]
                   [--put-only] [--resolution lww|earliest|collection]
-                  [--negate author|owner|both]
+                  [--negate author|owner|both] [--price BITS]
+                  [--price-above BYTES:BITS] [--rules FILE]
                                   create a database and delegate this node's device
                                   (largest value: 1 MiB unless set). RULE, the rule
                                   that every node enforces on each write:
@@ -92,7 +93,18 @@ owner (the owner key stays out of the node):
                                       shared subspace
                                     namespace-per-writer: anyone, in the shared
                                       subspace under agents/<own key hex>/
+                                    open-project: the owner and its delegates write
+                                      the owner's subspace, anyone writes under
+                                      agents/<own key hex>/ for a price; the owner
+                                      may negate (default: --price 20 --negate both)
                                   --put-only refuses deletions and negations.
+                                  --price: each write needs work, BITS leading zero
+                                  bits (20: less than a second, each bit doubles it).
+                                  Free: the owner and its delegates in the owner's
+                                  subspace;
+                                  --price-above: the price of larger values.
+                                  --rules: the access and validity programs from a
+                                  JSON file (docs/operations.md).
                                   Other arguments and --option=value are refused.
   owner delegate <db> <device> [--days N] [--name X]
                                   print a certificate for another device
@@ -259,13 +271,14 @@ fn hostname() -> Option<String> {
 fn print_entry(e: &Map) {
     let path = e.text("path").unwrap_or("?");
     let signer = short(e.text("signer").unwrap_or("?"), 8);
+    let id = short(e.text("id").unwrap_or("?"), 16);
     let subspace = e
         .text("subspace")
         .map(|s| &s[..8.min(s.len())])
         .unwrap_or("?");
     if e.flag("deleted") == Some(true) {
         println!(
-            "{path}\t(deleted)\tsubspace {subspace} · signer {signer} · ts {}",
+            "{path}\t(deleted)\tsubspace {subspace} · signer {signer} · ts {} · id {id}",
             e.uint("ts").unwrap_or(0)
         );
     } else {
@@ -278,7 +291,7 @@ fn print_entry(e: &Map) {
             })
             .unwrap_or_default();
         println!(
-            "{path}\t{value}\tsubspace {subspace} · signer {signer} · ts {}",
+            "{path}\t{value}\tsubspace {subspace} · signer {signer} · ts {} · id {id}",
             e.uint("ts").unwrap_or(0)
         );
     }
@@ -954,6 +967,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     r.uint("written").unwrap_or(0),
                     r.uint("skipped").unwrap_or(0)
                 );
+                for refused in r.list("refused").unwrap_or(&[]) {
+                    if let Value::Text(refused) = refused {
+                        println!("refused, still late: {refused}");
+                    }
+                }
                 return Ok(());
             }
             let r = rpc(with_db(request("late")))?;
@@ -1191,6 +1209,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let CreateDbOptions {
                 max_value,
                 access,
+                validity,
+                void_work,
+                has_own_rules,
                 rule,
                 negate,
             } = create_db_options(options)?;
@@ -1203,9 +1224,17 @@ fn run(args: Vec<String>) -> Result<(), String> {
             )
             .ok_or("bad device key")?;
             let mut genesis = Genesis::new(&name, owner.public(), access, now_ms());
+            genesis.contract.validity = validity;
+            genesis.limits.void_work = void_work;
             genesis.contract.resolution = Resolution { rule, negate };
             if let Some(m) = max_value {
                 genesis.limits.max_value = m;
+            }
+            if has_own_rules {
+                check_owner_writes_free(&genesis)?;
+            }
+            if let Some(warning) = dear_price_warning(&genesis) {
+                eprintln!("{warning}");
             }
             let genesis = genesis.sign(&owner);
             let db = genesis.id();
@@ -1215,13 +1244,18 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 .insert("cert", Value::Bytes(cert.encode()));
             rpc(m)?;
             println!(
-                "database {}\nowner {}\nrules {} · {} · negate {}\nthis node ({}) is delegated: \
+                "database {}\nowner {}\nrules {} · {} · negate {}{}\nthis node ({}) is delegated: \
                  it writes in the owner's subspace where the rules allow it",
                 db.to_hex(),
                 owner.public().to_hex(),
                 sameroot_core::logic::presets::describe(&genesis.genesis.contract.access),
                 rule.name(),
                 negate.name(),
+                sameroot_core::logic::presets::describe_validity(
+                    &genesis.genesis.contract.validity
+                )
+                .map(|text| format!(" · {text}"))
+                .unwrap_or_default(),
                 &device.to_hex()[..8]
             );
         }
@@ -1285,18 +1319,24 @@ fn parse_writers(list: &str) -> Result<Vec<PublicKey>, String> {
 }
 
 /// The options of `owner create-db` that take a value.
-const CREATE_DB_VALUE_OPTIONS: [&str; 5] = [
+const CREATE_DB_VALUE_OPTIONS: [&str; 8] = [
     "--max-value",
     "--access",
     "--writers",
     "--resolution",
     "--negate",
+    "--price",
+    "--price-above",
+    "--rules",
 ];
 
 /// What the options of `owner create-db` choose.
 struct CreateDbOptions {
     max_value: Option<u64>,
     access: Value,
+    validity: Value,
+    void_work: Option<u64>,
+    has_own_rules: bool,
     rule: Rule,
     negate: NegateRight,
 }
@@ -1306,6 +1346,7 @@ struct CreateDbOptions {
 /// once: an unknown argument, `--option=value`, or an option with no value is an
 /// error, so that a typo cannot make a database with other rules.
 fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
+    use sameroot_core::logic::presets;
     let mut values: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     let mut put_only = false;
     let mut remaining = args.iter().copied();
@@ -1346,7 +1387,39 @@ fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
         .transpose()?
         .unwrap_or_default();
     let access_name = values.get("--access").copied().unwrap_or("own-subspace");
-    let access = access_program(access_name, &writers, put_only)?;
+    let is_open_project = access_name == "open-project";
+    if is_open_project && put_only {
+        return Err(
+            "--put-only refuses negations, so nobody could cancel a record of an open project: \
+             leave it out"
+                .into(),
+        );
+    }
+    let (access, validity, void_work) = match values.get("--rules") {
+        Some(file) => {
+            let replaced = ["--access", "--writers", "--price", "--price-above"]
+                .into_iter()
+                .find(|option| values.contains_key(option))
+                .or(put_only.then_some("--put-only"));
+            if let Some(option) = replaced {
+                return Err(format!("--rules replaces {option}: give only one of them"));
+            }
+            let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+            programs_from_json(&text).map_err(|e| format!("{file}: {e}"))?
+        }
+        None => {
+            let default_price = is_open_project.then_some("20");
+            let price = price_option(
+                values.get("--price").copied().or(default_price),
+                values.get("--price-above").copied(),
+            )?;
+            (
+                access_program(access_name, &writers, put_only)?,
+                price.map_or_else(presets::always, presets::priced),
+                price.map(|price| price.bits),
+            )
+        }
+    };
     let rule = match values.get("--resolution") {
         Some(name) => {
             Rule::from_name(name).ok_or("--resolution must be lww, earliest or collection")?
@@ -1357,14 +1430,216 @@ fn create_db_options(args: &[&str]) -> Result<CreateDbOptions, String> {
         Some(name) => {
             NegateRight::from_name(name).ok_or("--negate must be author, owner or both")?
         }
+        None if is_open_project => NegateRight::Both,
         None => NegateRight::Author,
     };
     Ok(CreateDbOptions {
         max_value,
         access,
+        validity,
+        void_work,
+        has_own_rules: values.contains_key("--rules"),
         rule,
         negate,
     })
+}
+
+/// The price of `--price BITS` and `--price-above BYTES:BITS`; none without them.
+fn price_option(
+    bits: Option<&str>,
+    above: Option<&str>,
+) -> Result<Option<sameroot_core::logic::presets::Price>, String> {
+    let parse_bits = |text: &str| {
+        text.parse::<u64>()
+            .ok()
+            .filter(|bits| (1..=64).contains(bits))
+            .ok_or_else(|| format!("a price is a number of bits from 1 to 64, not {text}"))
+    };
+    let Some(bits) = bits else {
+        return match above {
+            None => Ok(None),
+            Some(_) => Err("--price-above needs --price".into()),
+        };
+    };
+    let bits = parse_bits(bits)?;
+    let above = above
+        .map(|text| {
+            let (bytes, bits_above) = text
+                .split_once(':')
+                .ok_or("--price-above is BYTES:BITS, for example 4096:24")?;
+            let bytes = bytes
+                .parse::<u64>()
+                .map_err(|_| "--price-above: BYTES must be a number")?;
+            Ok::<_, String>((bytes, parse_bits(bits_above)?))
+        })
+        .transpose()?;
+    if let Some((_, bits_above)) = above
+        && bits_above <= bits
+    {
+        return Err("--price-above must ask for more bits than --price".into());
+    }
+    Ok(Some(sameroot_core::logic::presets::Price { bits, above }))
+}
+
+/// The `access` and `validity` programs and the price of a void, `voidWork`, of a JSON
+/// object with these fields; the last two may be absent. Strings are text, `{"bytes": "<hex>"}` is a byte string such
+/// as a key, and an object with one other field calls that operator of Logic 1.
+fn programs_from_json(text: &str) -> Result<(Value, Value, Option<u64>), String> {
+    use serde_json::Value as Json;
+    fn program(json: &Json) -> Result<Value, String> {
+        Ok(match json {
+            Json::Bool(b) => Value::Bool(*b),
+            Json::Number(n) => Value::Uint(
+                n.as_u64()
+                    .ok_or_else(|| format!("{n}: only whole numbers from 0"))?,
+            ),
+            Json::String(s) => Value::Text(s.clone()),
+            Json::Array(items) => {
+                Value::Array(items.iter().map(program).collect::<Result<_, _>>()?)
+            }
+            Json::Object(fields) => {
+                let mut fields = fields.iter();
+                let (Some((name, argument)), None) = (fields.next(), fields.next()) else {
+                    return Err("an operator call is an object with one field".into());
+                };
+                if name == "bytes" {
+                    let bytes = argument
+                        .as_str()
+                        .and_then(unhex)
+                        .ok_or("\"bytes\" takes a hex string")?;
+                    return Ok(Value::Bytes(bytes));
+                }
+                let mut call = Map::new();
+                call.insert(name, program(argument)?);
+                Value::Map(call)
+            }
+            Json::Null => return Err("null is not a value of the rules language".into()),
+        })
+    }
+    let json: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let fields = json
+        .as_object()
+        .ok_or("the file must be an object with \"access\" and \"validity\"")?;
+    if let Some(unknown) = fields
+        .keys()
+        .find(|k| !matches!(&***k, "access" | "validity" | "voidWork"))
+    {
+        return Err(format!(
+            "unknown field {unknown}: use access, validity and voidWork"
+        ));
+    }
+    let checked = |name: &str, json: &Json| {
+        let program = program(json).map_err(|e| format!("{name}: {e}"))?;
+        sameroot_core::logic::check_program(&program).map_err(|e| format!("{name}: {e}"))?;
+        if let Some(variable) = unknown_variable(&program) {
+            return Err(format!(
+                "{name}: no entry has the variable {variable}: use one of {}",
+                sameroot_core::verify::ENTRY_INPUT_NAMES.join(", ")
+            ));
+        }
+        Ok::<_, String>(program)
+    };
+    let access = checked(
+        "access",
+        fields.get("access").ok_or("\"access\" is missing")?,
+    )?;
+    let validity = match fields.get("validity") {
+        Some(json) => checked("validity", json)?,
+        None => sameroot_core::logic::presets::always(),
+    };
+    let void_work = fields
+        .get("voidWork")
+        .map(|bits| {
+            bits.as_u64()
+                .filter(|bits| (1..=64).contains(bits))
+                .ok_or("voidWork: a price is a number of bits from 1 to 64")
+        })
+        .transpose()?;
+    Ok((access, validity, void_work))
+}
+
+/// Refuses rules of a file under which the owner cannot write their own subspace
+/// without work: the owner's tool signs the records of a succession, and it does none.
+fn check_owner_writes_free(genesis: &Genesis) -> Result<(), String> {
+    let owner = genesis.owner;
+    let let_the_owner_write = "let the owner write free, for example with {\"==\": [{\"var\": \
+                               \"chainRoot\"}, {\"var\": \"owner\"}]}";
+    for path in [
+        ["notes", "sample"],
+        [sameroot_core::succession::GRANTS, "sample"],
+    ] {
+        for value_size in [1, genesis.limits.max_value] {
+            let sample = sameroot_core::Header {
+                db: Digest::ZERO,
+                subspace: Subspace::Owner(owner),
+                path: Path::from_strs(path),
+                op: Op::Put,
+                ts: genesis.created_at,
+                exp: None,
+                value_size,
+                value_hash: Digest::ZERO,
+                target: None,
+                signer: owner,
+                cert: None,
+                work: 0,
+            };
+            let write = format!("{} with {value_size} bytes", path.join("/"));
+            match sameroot_core::required_work(genesis, &sample, &owner) {
+                Some(0) => {}
+                Some(bits) => {
+                    return Err(format!(
+                        "these rules ask the owner for {bits} bits of work to write {write}, so \
+                         a succession would fail: {let_the_owner_write}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "these rules refuse the owner's own write of {write}, so a succession \
+                         would fail: {let_the_owner_write}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The most work that a node does for a write unless `SAMEROOT_MAX_WORK` is set.
+const DEFAULT_MAX_WORK: u32 = 26;
+
+/// A warning when nodes with the default settings refuse to pay for a stranger's
+/// smallest record.
+fn dear_price_warning(genesis: &Genesis) -> Option<String> {
+    let bits = genesis.limits.void_work?;
+    (bits > u64::from(DEFAULT_MAX_WORK)).then(|| {
+        format!(
+            "warning: {bits} bits is above the {DEFAULT_MAX_WORK} bits that a node does by \
+             default, so strangers must set SAMEROOT_MAX_WORK={bits} to write"
+        )
+    })
+}
+
+/// The first variable of a program that no entry has: a typing error, which would refuse
+/// every record.
+fn unknown_variable(program: &Value) -> Option<String> {
+    match program {
+        Value::Array(items) => items.iter().find_map(unknown_variable),
+        Value::Map(call) => call.iter().find_map(|(operator, arguments)| {
+            let name = match arguments {
+                Value::Array(items) => items.first(),
+                single => Some(single),
+            };
+            match (operator, name) {
+                ("var", Some(Value::Text(name)))
+                    if !sameroot_core::verify::ENTRY_INPUT_NAMES.contains(&name.as_str()) =>
+                {
+                    Some(name.clone())
+                }
+                _ => unknown_variable(arguments),
+            }
+        }),
+        _ => None,
+    }
 }
 
 /// The `access` program of `--access`, with `--writers` for the two allowlists and
@@ -1385,10 +1660,11 @@ fn access_program(name: &str, writers: &[PublicKey], put_only: bool) -> Result<V
         "public-shared" => presets::public_shared(),
         "shared-writers" => presets::shared_allowlist(writers),
         "namespace-per-writer" => presets::namespace_per_writer(),
+        "open-project" => presets::open_project(),
         other => {
             return Err(format!(
                 "unknown --access {other}: use own-subspace, owner-only, writers, \
-                 public-shared, shared-writers or namespace-per-writer"
+                 public-shared, shared-writers, namespace-per-writer or open-project"
             ));
         }
     };
@@ -1412,6 +1688,7 @@ mod tests {
             "owner-only",
             "public-shared",
             "namespace-per-writer",
+            "open-project",
         ] {
             assert_eq!(describe(&access_program(name, &[], false).unwrap()), name);
         }
@@ -1432,6 +1709,103 @@ mod tests {
         assert!(access_program("anyone", &[], false).is_err());
         assert!(parse_writers("zz").is_err());
         assert_eq!(parse_writers(&"ab".repeat(32)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_price_and_the_open_project_defaults_are_read() {
+        use sameroot_core::logic::presets::describe_validity;
+        let price_of =
+            |args: &[&str]| describe_validity(&create_db_options(args).unwrap().validity);
+        assert_eq!(price_of(&[]), None);
+        assert_eq!(
+            price_of(&["--price", "18", "--price-above", "4096:22"]).unwrap(),
+            "price 18 bits, 22 above 4096 bytes"
+        );
+        let open = create_db_options(&["--access", "open-project"]).unwrap();
+        assert_eq!(describe_validity(&open.validity).unwrap(), "price 20 bits");
+        assert_eq!(open.negate.name(), "both");
+        assert_eq!(
+            price_of(&["--access", "open-project", "--price", "22"]).unwrap(),
+            "price 22 bits"
+        );
+    }
+
+    #[test]
+    fn rules_are_read_from_json() {
+        use sameroot_core::logic::presets;
+        let writer = PublicKey([0xab; 32]);
+        let text = format!(
+            r#"{{ "access": {{ "in": [{{ "var": ["chainRoot"] }}, [{{ "bytes": "{}" }}]] }},
+                 "validity": {{ "or": [
+                    {{ "==": [{{ "var": ["chainRoot"] }}, {{ "var": ["owner"] }}] }},
+                    {{ ">=": [{{ "var": ["work"] }}, 20] }}] }} }}"#,
+            writer.to_hex()
+        );
+        let (access, validity, void_work) = programs_from_json(&text).unwrap();
+        assert_eq!(void_work, None);
+        assert_eq!(access, presets::allowlist(&[writer]));
+        assert_eq!(
+            validity,
+            presets::priced(presets::Price {
+                bits: 20,
+                above: None
+            })
+        );
+        let (_, default_validity, void_work) =
+            programs_from_json(r#"{ "access": true, "voidWork": 22 }"#).unwrap();
+        assert_eq!(void_work, Some(22));
+        assert_eq!(default_validity, presets::always());
+        for refused in [
+            "[]",
+            r#"{ "validity": true }"#,
+            r#"{ "access": true, "acess": true }"#,
+            r#"{ "access": true, "voidWork": 0 }"#,
+            r#"{ "access": { "==": [{ "var": "chainroot" }, { "var": "owner" }] } }"#,
+            r#"{ "access": { "spend": [1, 2] } }"#,
+            r#"{ "access": { "==": [1] } }"#,
+            r#"{ "access": { "==": [1, -1] } }"#,
+            r#"{ "access": { "bytes": "xyz" } }"#,
+            r#"{ "access": null }"#,
+        ] {
+            assert!(programs_from_json(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn rules_that_ask_the_owner_for_work_are_refused() {
+        use sameroot_core::logic::presets;
+        let owner = SecretKey::from_seed([5; 32]).public();
+        let mut genesis = Genesis::new("x", owner, presets::open_project(), 1);
+        genesis.contract.validity = presets::priced(presets::Price {
+            bits: 20,
+            above: None,
+        });
+        check_owner_writes_free(&genesis).unwrap();
+        let (_, everyone_pays, _) = programs_from_json(
+            r#"{ "access": true, "validity": { ">=": [{ "var": "work" }, 9] } }"#,
+        )
+        .unwrap();
+        genesis.contract.validity = everyone_pays;
+        assert!(
+            check_owner_writes_free(&genesis)
+                .unwrap_err()
+                .contains("9 bits")
+        );
+        let (_, large_values_cost, _) = programs_from_json(
+            r#"{ "access": true, "validity": { "or": [
+                { "<=": [{ "var": "valueSize" }, 10] }, { ">=": [{ "var": "work" }, 9] }] } }"#,
+        )
+        .unwrap();
+        genesis.contract.validity = large_values_cost;
+        assert!(check_owner_writes_free(&genesis).is_err());
+        let (nobody_writes, always, _) = programs_from_json(r#"{ "access": false }"#).unwrap();
+        genesis.contract.access = nobody_writes;
+        genesis.contract.validity = always;
+        assert!(
+            check_owner_writes_free(&genesis)
+                .unwrap_err()
+                .contains("refuse the owner")
+        );
     }
 
     #[test]
@@ -1473,6 +1847,7 @@ mod tests {
 
         for refused in [
             &["--acess", "owner-only"][..],
+            &["--access", "open-project", "--put-only"],
             &["--access=owner-only"],
             &["--access"],
             &["--access", "--put-only"],
@@ -1480,6 +1855,12 @@ mod tests {
             &["--access", "owner-only", "--access", "owner-only"],
             &["extra"],
             &["--max-value", "lots"],
+            &["--price", "0"],
+            &["--price", "cheap"],
+            &["--price-above", "4096:24"],
+            &["--price", "20", "--price-above", "4096"],
+            &["--price", "20", "--price-above", "4096:20"],
+            &["--price", "20", "--rules", "rules.json"],
         ] {
             assert!(create_db_options(refused).is_err(), "{refused:?}");
         }
