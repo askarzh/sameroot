@@ -81,7 +81,18 @@ fn three_nodes_form_a_mesh_and_survive_the_first() {
         || peer_sessions(&c, &db) == 2 && peer_sessions(&b, &db) == 2,
         &[&a, &b, &c],
     );
-    assert_eq!(known_from(&c, &db, "exchange"), 1);
+    let b_endpoint = endpoint_of(&b);
+    wait_for(
+        "C learns of B from A",
+        30,
+        || known_endpoints(&c, &db).contains(&b_endpoint),
+        &[&a, &b, &c],
+    );
+    let learned_by_exchange = known_from(&c, &db, "exchange");
+    assert!(
+        (1..=2).contains(&learned_by_exchange),
+        "A names B, and B may name A: {learned_by_exchange}"
+    );
     assert_eq!(known_from(&c, &db, "invite"), 1);
 
     a.stop();
