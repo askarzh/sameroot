@@ -199,12 +199,40 @@ pub fn decode(input: &[u8]) -> Result<Value, DecodeError> {
     if reader.pos != input.len() {
         return Err(DecodeError::TrailingBytes);
     }
-    // The checks above already enforce canonical form; this is the belt-and-braces
-    // rule the spec requires of every implementation.
-    if encode(&value) != input {
+    let mut again = Vec::with_capacity(input.len());
+    encode_into(&value, &mut again);
+    if again != input {
         return Err(DecodeError::NotCanonical);
     }
     Ok(value)
+}
+
+/// What the allocator may add to each allocation.
+const ALLOCATION_OVERHEAD: usize = 32;
+/// The fewest fields per tree node in a map that was filled in key order.
+const FIELDS_PER_TREE_NODE: usize = 5;
+/// The largest tree node of a [`Map`]: 11 fields, 12 children and the links.
+const TREE_NODE_BYTES: usize =
+    11 * (size_of::<CanonicalKey>() + size_of::<Value>()) + 14 * size_of::<usize>();
+
+fn allocation(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes.saturating_add(ALLOCATION_OVERHEAD)
+    }
+}
+
+/// An upper estimate of the memory that [`decode`] would allocate for the value of
+/// `input`, in bytes. Small nested items need many times their encoded size, so a
+/// caller that reads bytes from an untrusted peer checks this first. It allocates
+/// nothing itself.
+///
+/// This is not a part of the format: [`decode`] accepts a value of any size. Bytes
+/// that end inside a value are an error here; other faults may be left to [`decode`].
+pub fn decoded_size(input: &[u8]) -> Result<usize, DecodeError> {
+    let mut reader = Reader { input, pos: 0 };
+    Ok(reader.decoded_size(0)?.saturating_add(size_of::<Value>()))
 }
 
 struct Reader<'a> {
@@ -213,6 +241,47 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Skips one value; returns the memory it needs besides its own [`Value`].
+    fn decoded_size(&mut self, depth: usize) -> Result<usize, DecodeError> {
+        let initial = self.byte()?;
+        let major = initial >> 5;
+        if matches!(major, 6 | 7) {
+            return Ok(0);
+        }
+        let n = self.argument(initial)?;
+        match major {
+            2 | 3 => Ok(allocation(self.take(n)?.len())),
+            4 | 5 => {
+                if depth >= MAX_DEPTH {
+                    return Err(DecodeError::TooDeep);
+                }
+                if n > (self.input.len() - self.pos) as u64 {
+                    return Err(DecodeError::Eof);
+                }
+                let n = n as usize;
+                let mut size = if major == 4 {
+                    allocation(n.saturating_mul(size_of::<Value>()))
+                } else {
+                    n.div_ceil(FIELDS_PER_TREE_NODE)
+                        .saturating_mul(allocation(TREE_NODE_BYTES))
+                };
+                for _ in 0..n {
+                    if major == 5 {
+                        let key_initial = self.byte()?;
+                        if key_initial >> 5 != 3 {
+                            return Err(DecodeError::NonTextKey);
+                        }
+                        let len = self.argument(key_initial)?;
+                        size = size.saturating_add(allocation(self.take(len)?.len()));
+                    }
+                    size = size.saturating_add(self.decoded_size(depth + 1)?);
+                }
+                Ok(size)
+            }
+            _ => Ok(0),
+        }
+    }
+
     fn byte(&mut self) -> Result<u8, DecodeError> {
         let b = *self.input.get(self.pos).ok_or(DecodeError::Eof)?;
         self.pos += 1;
@@ -360,6 +429,30 @@ mod tests {
         }
         assert_eq!(decode(&hex("1817")), Err(DecodeError::NonCanonicalInt));
         assert_eq!(decode(&hex("190017")), Err(DecodeError::NonCanonicalInt));
+    }
+
+    #[test]
+    fn decoded_size_counts_what_small_items_cost() {
+        let value = size_of::<Value>();
+        assert_eq!(decoded_size(&hex("00")), Ok(value));
+        assert_eq!(decoded_size(&hex("80")), Ok(value));
+        assert_eq!(
+            decoded_size(&hex("828100420102")),
+            Ok(value + allocation(2 * value) + allocation(value) + allocation(2))
+        );
+        assert_eq!(
+            decoded_size(&hex("a1616100")),
+            Ok(value + allocation(TREE_NODE_BYTES) + allocation(1))
+        );
+        assert_eq!(decoded_size(&hex("8200")), Err(DecodeError::Eof));
+        assert_eq!(
+            decoded_size(&hex("9bffffffffffffffff")),
+            Err(DecodeError::Eof)
+        );
+        let deep: Vec<u8> = std::iter::repeat_n(0x81u8, MAX_DEPTH + 1)
+            .chain([0x00])
+            .collect();
+        assert_eq!(decoded_size(&deep), Err(DecodeError::TooDeep));
     }
 
     #[test]

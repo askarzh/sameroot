@@ -76,6 +76,21 @@ proptest! {
         prop_assert_eq!(cbor::decode(&bytes).unwrap(), v);
     }
 
+    /// The size check that runs before the decoder refuses nothing the decoder accepts.
+    #[test]
+    fn every_value_has_a_decoded_size(v in value()) {
+        let bytes = cbor::encode(&v);
+        prop_assert!(cbor::decoded_size(&bytes).unwrap() >= size_of::<Value>());
+    }
+
+    #[test]
+    fn decoded_size_takes_any_bytes(bytes in vec(any::<u8>(), 0..256)) {
+        let size = cbor::decoded_size(&bytes);
+        if cbor::decode(&bytes).is_ok() {
+            prop_assert!(size.is_ok());
+        }
+    }
+
     /// Whatever the decoder accepts is canonical: it encodes back to the same bytes.
     #[test]
     fn cbor_accepts_only_canonical_bytes(bytes in vec(any::<u8>(), 0..256)) {

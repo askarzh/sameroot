@@ -32,13 +32,17 @@
 //!    admitted from another peer) to its sessions at once, as an unrequested
 //!    `records` frame. That is half a round trip instead of a walk; the walk remains
 //!    the way to catch up on everything else.
-//! 7. **Peers:** to a peer whose `hello` had `px`, a session sends the other holders
+//! 7. **Memory:** all sessions of the process share [`ARRIVING_MEMORY`] for frames that
+//!    are not complete and [`RECEIVE_MEMORY`] to decode and handle complete ones. A
+//!    frame or a signed object whose decoded form is too large ends the session before
+//!    it is decoded.
+//! 8. **Peers:** to a peer whose `hello` had `px`, a session sends the other holders
 //!    that its node offers, as `peers {list: [{id, me}]}`: at most
 //!    [`MAX_OFFERED_PEERS`] items, only when the list changed, and at most once per
 //!    [`PEERS_INTERVAL`]. A peer without `px` (version 0.1.1, or the exchange off)
 //!    never gets one, because it ends a session on a message it does not know.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,7 +53,7 @@ use sameroot_core::ledger::{Kind, MAX_DEPTH, Node, Slot};
 use sameroot_core::{Digest, Op, Reject, SignedCert, SignedForward, SignedGenesis, now_ms};
 use sameroot_store::{Outcome, Record, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc};
 
 /// Protocol version (3: the ledger trie; 4: values beyond inline ones leave the
 /// protocol for the blob store; 5: design 0004 records: voids with keep lists, key
@@ -57,12 +61,30 @@ use tokio::sync::mpsc;
 pub const PROTOCOL_VERSION: u64 = 5;
 /// Largest frame accepted.
 pub const MAX_FRAME: usize = 16 << 20;
+/// A frame up to this size counts neither for [`ARRIVING_MEMORY`] nor for
+/// [`RECEIVE_MEMORY`], so large frames can't stop small writes.
+pub const SMALL_FRAME: usize = 16 << 10;
+/// Most memory that one received frame may need once decoded.
+pub const MAX_DECODED_FRAME: usize = 64 << 20;
+/// Most memory that one signed object inside a frame may need once decoded.
+pub const MAX_DECODED_OBJECT: usize = 32 << 20;
+/// Most memory for the unfinished frames above [`SMALL_FRAME`] of all sessions of this
+/// process. Above it, the session whose frame started first ends: a peer that stalls
+/// loses its place to the peers that send.
+pub const ARRIVING_MEMORY: usize = 96 << 20;
+/// Most memory to decode and handle the complete frames above [`SMALL_FRAME`] of all
+/// sessions of this process. A session waits for its share.
+pub const RECEIVE_MEMORY: usize = 256 << 20;
+/// How long a session waits for the next bytes of a frame that has started. A slow
+/// link may take any time for a whole frame.
+pub const FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Paths per `getNodes` request.
 pub const NODES_PER_REQUEST: usize = 64;
 /// Ids per `want` request.
 pub const IDS_PER_REQUEST: usize = 1024;
-/// Largest response frame we build; responses are split to stay under it.
-pub const RESPONSE_BUDGET: usize = 8 << 20;
+/// Largest response frame we build; responses are split to stay under it. Records
+/// count when their frame is complete, so a slow link keeps what it got so far.
+pub const RESPONSE_BUDGET: usize = 2 << 20;
 /// Most nodes walked in one pull.
 pub const MAX_NODES_PER_PULL: usize = 1_000_000;
 /// Cap on per-session id sets (negative cache, wanted, queue).
@@ -382,16 +404,201 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Value> {
+/// The share of [`RECEIVE_MEMORY`] that is free.
+static FREE_RECEIVE_MEMORY: Semaphore = Semaphore::const_new(RECEIVE_MEMORY);
+
+/// The unfinished frames of all sessions, in the order in which they started.
+struct Arriving {
+    limit: usize,
+    state: Mutex<ArrivingState>,
+}
+
+struct ArrivingState {
+    bytes: usize,
+    next: u64,
+    frames: BTreeMap<u64, (usize, Arc<Notify>)>,
+}
+
+static ARRIVING: Arriving = Arriving::new(ARRIVING_MEMORY);
+
+impl Arriving {
+    const fn new(limit: usize) -> Arriving {
+        Arriving {
+            limit,
+            state: Mutex::new(ArrivingState {
+                bytes: 0,
+                next: 0,
+                frames: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ArrivingState> {
+        self.state.lock().expect("arriving frames")
+    }
+
+    fn start(&'static self) -> ArrivingFrame {
+        let evicted = Arc::new(Notify::new());
+        let mut state = self.lock();
+        let number = state.next;
+        state.next += 1;
+        state.frames.insert(number, (0, evicted.clone()));
+        ArrivingFrame {
+            arriving: self,
+            number,
+            evicted,
+        }
+    }
+}
+
+impl ArrivingState {
+    fn remove(&mut self, number: u64) {
+        if let Some((bytes, _)) = self.frames.remove(&number) {
+            self.bytes -= bytes;
+        }
+    }
+}
+
+/// One unfinished frame; it leaves [`Arriving`] when it is dropped.
+struct ArrivingFrame {
+    arriving: &'static Arriving,
+    number: u64,
+    evicted: Arc<Notify>,
+}
+
+impl ArrivingFrame {
+    /// Counts `more` bytes for this frame. While there are too many, the oldest frame
+    /// goes; that may be this one.
+    fn grow(&self, more: usize) {
+        let mut state = self.arriving.lock();
+        let Some((bytes, _)) = state.frames.get_mut(&self.number) else {
+            return;
+        };
+        *bytes += more;
+        state.bytes += more;
+        while state.bytes > self.arriving.limit {
+            let (&oldest, (_, evicted)) = state.frames.first_key_value().expect("counted");
+            evicted.notify_one();
+            state.remove(oldest);
+        }
+    }
+}
+
+impl Drop for ArrivingFrame {
+    fn drop(&mut self) {
+        self.arriving.lock().remove(self.number);
+    }
+}
+
+/// Where received frames get their memory; one for the process, others in tests.
+#[derive(Clone, Copy)]
+struct ReceiveMemory {
+    arriving: &'static Arriving,
+    free: &'static Semaphore,
+}
+
+/// A received frame, with its share of the receive memory until it is dropped.
+#[derive(Debug)]
+struct Frame {
+    value: Value,
+    _reserved: Option<SemaphorePermit<'static>>,
+}
+
+/// The most memory a frame of `len` bytes may need once decoded. Honest frames stay
+/// below it: their densest content, small records, needs about 6 times its size.
+fn decoded_frame_limit(len: usize) -> usize {
+    ((128 << 10) + 8 * len).min(MAX_DECODED_FRAME)
+}
+
+/// Refuses bytes that would need more than `limit` bytes of memory once decoded.
+/// Every decoder of bytes from a peer runs behind this check.
+fn check_decoded_size(bytes: &[u8], limit: usize) -> Result<usize> {
+    let size = cbor::decoded_size(bytes).map_err(|e| Error::Protocol(format!("cbor: {e}")))?;
+    if size > limit {
+        return Err(protocol("the decoded form needs too much memory"));
+    }
+    Ok(size)
+}
+
+/// A signed object inside a frame, once it is safe to decode.
+fn object(bytes: &[u8]) -> Result<&[u8]> {
+    check_decoded_size(bytes, MAX_DECODED_OBJECT)?;
+    Ok(bytes)
+}
+
+/// Reads the `len` bytes of a frame. The buffer grows with the bytes that arrive, so
+/// an announced length costs nothing.
+async fn read_body<R: AsyncRead + Unpin>(
+    r: &mut R,
+    len: usize,
+    arriving: Option<&ArrivingFrame>,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while body.len() < len {
+        let start = body.len();
+        let end = len.min((2 * start).max(SMALL_FRAME));
+        if let Some(frame) = arriving {
+            frame.grow(end - start);
+        }
+        body.reserve_exact(end - start);
+        body.resize(end, 0);
+        let mut filled = start;
+        while filled < end {
+            let read = tokio::time::timeout(FRAME_STALL_TIMEOUT, r.read(&mut body[filled..]))
+                .await
+                .map_err(|_| protocol("the peer stopped in the middle of a frame"))??;
+            if read == 0 {
+                return Err(Error::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            filled += read;
+        }
+    }
+    Ok(body)
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, memory: ReceiveMemory) -> Result<Frame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await?;
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_FRAME {
         return Err(protocol("frame too large"));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
-    cbor::decode(&buf).map_err(|e| Error::Protocol(format!("frame: {e}")))
+    let arriving = (len > SMALL_FRAME).then(|| memory.arriving.start());
+    let receive = async {
+        let body = read_body(r, len, arriving.as_ref()).await?;
+        let size = check_decoded_size(&body, decoded_frame_limit(len))?;
+        let reserved = if arriving.is_some() {
+            // The bytes, their re-encoding in the decoder, and the decoded form. The
+            // session only waits here for frames that are complete, so no peer can
+            // hold this memory by sending nothing.
+            let most = (2 * len + size) as u32;
+            Some(memory.free.acquire_many(most).await.expect("never closed"))
+        } else {
+            None
+        };
+        Ok::<_, Error>((body, size, reserved))
+    };
+    let evicted = async {
+        match &arriving {
+            Some(frame) => frame.evicted.notified().await,
+            None => std::future::pending().await,
+        }
+    };
+    let (body, size, mut reserved) = tokio::select! {
+        biased;
+        received = receive => received?,
+        _ = evicted => return Err(protocol("too many unfinished frames at this node")),
+    };
+    drop(arriving);
+    let value = cbor::decode(&body).map_err(|e| Error::Protocol(format!("frame: {e}")))?;
+    drop(body);
+    if let Some(reserved) = &mut reserved {
+        drop(reserved.split(reserved.num_permits().saturating_sub(size)));
+    }
+    Ok(Frame {
+        value,
+        _reserved: reserved,
+    })
 }
 
 fn msg(t: &str) -> Map {
@@ -538,17 +745,17 @@ impl State {
         forwards: &[Value],
         have_genesis: bool,
         events: &mpsc::UnboundedSender<Event>,
-        in_rx: &mut mpsc::Receiver<Result<Value>>,
+        in_rx: &mut mpsc::Receiver<Result<Frame>>,
     ) -> Result<()> {
         if !have_genesis {
             let f = tokio::time::timeout(GENESIS_TIMEOUT, in_rx.recv())
                 .await
                 .map_err(|_| protocol("no genesis in time"))?
                 .ok_or_else(|| protocol("closed before the genesis"))??;
-            let Value::Map(m) = f else {
+            let Value::Map(m) = f.value else {
                 return Err(protocol("frame is not a map"));
             };
-            let g = SignedGenesis::decode(bytes(&m, "g")?)
+            let g = SignedGenesis::decode(object(bytes(&m, "g")?)?)
                 .map_err(|e| Error::Protocol(format!("genesis: {e}")))?;
             if g.id() != self.db {
                 return Err(protocol("genesis of another database"));
@@ -560,8 +767,8 @@ impl State {
             let Value::Bytes(b) = f else {
                 return Err(protocol("forward"));
             };
-            let f =
-                SignedForward::decode(b).map_err(|e| Error::Protocol(format!("forward: {e}")))?;
+            let f = SignedForward::decode(object(b)?)
+                .map_err(|e| Error::Protocol(format!("forward: {e}")))?;
             if f.forward.db != self.db {
                 return Err(protocol("forward of another database"));
             }
@@ -678,8 +885,8 @@ impl State {
             let Some(Value::Bytes(nb)) = m.get("n") else {
                 continue;
             }; // no node there
-            let node =
-                Node::decode_at(nb, &path).map_err(|e| Error::Protocol(format!("node: {e}")))?;
+            let node = Node::decode_at(object(nb)?, &path)
+                .map_err(|e| Error::Protocol(format!("node: {e}")))?;
             // A node that doesn't hash to what its parent (or the root) promised: the
             // peer's tree moved since, or the peer is lying. Not walked; a few such
             // nodes end the pull, and the next root starts a fresh one.
@@ -821,14 +1028,14 @@ impl State {
                 return Err(protocol("record"));
             };
             let kind = Kind::from_code(uint(m, "k")?).ok_or_else(|| protocol("record kind"))?;
-            let record = Record::decode(kind, bytes(m, "r")?)
+            let record = Record::decode(kind, object(bytes(m, "r")?)?)
                 .map_err(|e| Error::Protocol(format!("record: {e}")))?;
             let id = record.id();
             self.wanted.remove(&id);
             let certs: Vec<SignedCert> = array(m, "c")?
                 .iter()
                 .filter_map(|c| match c {
-                    Value::Bytes(b) => SignedCert::decode(b).ok(),
+                    Value::Bytes(b) => SignedCert::decode(object(b).ok()?).ok(),
                     _ => None,
                 })
                 .take(sameroot_core::cert::MAX_CHAIN)
@@ -1001,10 +1208,14 @@ where
     });
     // Frames are read by a task of their own: a read is never cancelled midway, so
     // timers and resyncs can't desynchronise the stream.
-    let (in_tx, mut in_rx) = mpsc::channel::<Result<Value>>(16);
+    let (in_tx, mut in_rx) = mpsc::channel::<Result<Frame>>(1);
+    let memory = ReceiveMemory {
+        arriving: &ARRIVING,
+        free: &FREE_RECEIVE_MEMORY,
+    };
     let reader_task = tokio::spawn(async move {
         loop {
-            let frame = read_frame(&mut reader).await;
+            let frame = read_frame(&mut reader, memory).await;
             let end = frame.is_err();
             if in_tx.send(frame).await.is_err() || end {
                 break;
@@ -1052,7 +1263,7 @@ async fn session<V: Values>(
     db: Digest,
     events: &mpsc::UnboundedSender<Event>,
     outbox: &Outbox,
-    in_rx: &mut mpsc::Receiver<Result<Value>>,
+    in_rx: &mut mpsc::Receiver<Result<Frame>>,
     control_rx: &mut mpsc::UnboundedReceiver<Control>,
     exchange: &Exchange,
     peer_said: &PeerSaid<'_>,
@@ -1103,7 +1314,7 @@ async fn session<V: Values>(
         .await
         .map_err(|_| protocol("no hello in time"))?
         .ok_or_else(|| protocol("closed before hello"))??;
-    let Value::Map(peer) = first else {
+    let Value::Map(peer) = first.value else {
         return Err(protocol("hello"));
     };
     match get(&peer, "t")? {
@@ -1248,11 +1459,15 @@ async fn session<V: Values>(
                 continue;
             }
         };
-        let Value::Map(m) = (match frame {
-            Ok(v) => v,
+        let Frame {
+            value,
+            _reserved: _held_while_handled,
+        } = match frame {
+            Ok(f) => f,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
-        }) else {
+        };
+        let Value::Map(m) = value else {
             return Err(protocol("frame is not a map"));
         };
         let t = match get(&m, "t")? {
@@ -1261,7 +1476,7 @@ async fn session<V: Values>(
         };
         match t.as_str() {
             "genesis" => {
-                let g = SignedGenesis::decode(bytes(&m, "g")?)
+                let g = SignedGenesis::decode(object(bytes(&m, "g")?)?)
                     .map_err(|e| Error::Protocol(format!("genesis: {e}")))?;
                 if g.id() != db {
                     return Err(protocol("genesis of another database"));
@@ -1356,6 +1571,130 @@ async fn session<V: Values>(
                 }
             }
             other => return Err(Error::Protocol(format!("unknown message {other}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory(arriving: usize, free: usize) -> ReceiveMemory {
+        ReceiveMemory {
+            arriving: Box::leak(Box::new(Arriving::new(arriving))),
+            free: Box::leak(Box::new(Semaphore::new(free))),
+        }
+    }
+
+    fn framed(value: &Value) -> Vec<u8> {
+        let bytes = cbor::encode(value);
+        let mut out = (bytes.len() as u32).to_be_bytes().to_vec();
+        out.extend(bytes);
+        out
+    }
+
+    #[tokio::test]
+    async fn a_large_frame_keeps_its_share_until_it_is_dropped() {
+        let memory = memory(ARRIVING_MEMORY, RECEIVE_MEMORY);
+        let len = 1 << 20;
+        let bytes = framed(&Value::Bytes(vec![0; len]));
+        let frame = read_frame(&mut bytes.as_slice(), memory).await.unwrap();
+        assert_eq!(memory.arriving.lock().bytes, 0);
+        let held = RECEIVE_MEMORY - memory.free.available_permits();
+        assert!((len..len + 1024).contains(&held), "{held}");
+        drop(frame);
+        assert_eq!(memory.free.available_permits(), RECEIVE_MEMORY);
+    }
+
+    #[tokio::test]
+    async fn a_small_frame_needs_no_share() {
+        let bytes = framed(&Value::Bytes(vec![0; SMALL_FRAME - 16]));
+        read_frame(&mut bytes.as_slice(), memory(0, 0))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_stops_midway_ends_the_session() {
+        let memory = memory(ARRIVING_MEMORY, RECEIVE_MEMORY);
+        let (mut near, mut far) = tokio::io::duplex(64);
+        far.write_all(&(MAX_FRAME as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let error = read_frame(&mut near, memory).await.unwrap_err();
+        assert!(error.to_string().contains("stopped"), "{error}");
+        assert_eq!(memory.arriving.lock().bytes, 0);
+        assert_eq!(memory.free.available_permits(), RECEIVE_MEMORY);
+    }
+
+    /// A slow link is not a stalled one.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_frame_arrives_as_long_as_bytes_come() {
+        let (mut near, mut far) = tokio::io::duplex(64);
+        let bytes = framed(&Value::Bytes(vec![0; 1 << 20]));
+        let started = tokio::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            for part in bytes.chunks(8 << 10) {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                far.write_all(part).await.unwrap();
+            }
+        });
+        read_frame(&mut near, memory(ARRIVING_MEMORY, RECEIVE_MEMORY))
+            .await
+            .unwrap();
+        assert!(started.elapsed() > Duration::from_secs(1000));
+        sender.await.unwrap();
+    }
+
+    /// The stalled frame that started first makes room for one that arrives.
+    #[tokio::test]
+    async fn the_oldest_unfinished_frame_makes_room() {
+        let memory = memory(3 << 20, RECEIVE_MEMORY);
+        let (mut near, mut far) = tokio::io::duplex(4 << 20);
+        far.write_all(&(MAX_FRAME as u32).to_be_bytes())
+            .await
+            .unwrap();
+        far.write_all(&vec![0; 1 << 20]).await.unwrap();
+        let stalled = tokio::spawn(async move { read_frame(&mut near, memory).await });
+        while memory.arriving.lock().bytes < 2 << 20 {
+            tokio::task::yield_now().await;
+        }
+        let bytes = framed(&Value::Bytes(vec![0; 2 << 20]));
+        read_frame(&mut bytes.as_slice(), memory).await.unwrap();
+        let error = stalled.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("unfinished"), "{error}");
+        assert_eq!(memory.arriving.lock().bytes, 0);
+    }
+
+    /// The densest frames an honest peer builds stay far from the limit: voids, the
+    /// smallest records, without a chain.
+    #[test]
+    fn frames_of_the_smallest_records_are_within_the_limit() {
+        let key = sameroot_core::SecretKey::from_seed([1; 32]);
+        let void = sameroot_core::Void {
+            db: Digest::ZERO,
+            target: sameroot_core::VoidTarget::Cert(Digest::ZERO),
+            keep: None,
+            before: None,
+            work: 0,
+            signer: key.public(),
+        }
+        .sign(&key);
+        let record = Record::Void(void).encode();
+        for count in [1, 100, 20_000] {
+            let items = (0..count)
+                .map(|_| {
+                    let mut m = Map::new();
+                    m.insert("k", Value::Uint(1))
+                        .insert("r", Value::Bytes(record.clone()))
+                        .insert("c", Value::Array(Vec::new()));
+                    Value::Map(m)
+                })
+                .collect();
+            let bytes = cbor::encode(&records_frame(items, true));
+            let size = cbor::decoded_size(&bytes).unwrap();
+            let limit = decoded_frame_limit(bytes.len());
+            assert!(size * 5 < limit * 4, "{count}: {size} of {limit}");
         }
     }
 }
