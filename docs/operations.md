@@ -13,6 +13,9 @@ running node.
 This example makes a database on machine A and replicates it on machine B. Do the
 steps in this order.
 
+The commands have comments (`# …`). If you paste them into zsh, the default shell of macOS,
+run `setopt interactivecomments` first.
+
 1. Install `samerootd`, `sameroot` and `sameroot-mcp` on each machine, in a directory
    on `PATH`. Use the release archives (see the README) or `cargo build --release`.
 2. On A, start the node and wait until it answers:
@@ -26,7 +29,7 @@ steps in this order.
 
    ```bash
    sameroot owner init
-   sameroot owner create-db notes      # the line "database <db>" gives the full id
+   sameroot owner create-db notes --access owner-only   # "database <db>" gives the full id
    sameroot invite                     # sameroot:join?v=1&db=…&id=…
    ```
 
@@ -309,6 +312,9 @@ sameroot owner create-db team --access namespace-per-writer --resolution collect
 | `shared-writers --writers HEX,HEX` | The listed keys, in the shared subspace |
 | `namespace-per-writer` | Anyone, in the shared subspace, only under `agents/<own key hex>/` |
 
+For the memory of your own agents, use `owner-only`: a machine without a certificate then
+gets an error when it writes, and nobody else can add records.
+
 - `--put-only` refuses deletions and negations.
 - `--resolution`: `lww` (the newest write of a key wins, the default), `earliest` (the
   first one wins), or `collection` (every put of a key stays).
@@ -336,8 +342,8 @@ With `SAMEROOT_AGENT=<name>` in the MCP server's environment (`claude`, `codex`,
   at most 30 days, never past the device's certificate;
 - the certificate is renewed in its last week.
 
-One agent can then be revoked without the others. Without `SAMEROOT_AGENT`, writes are
-signed by the device.
+One leaked key can then be revoked without the others. Without `SAMEROOT_AGENT`, writes
+are signed by the device.
 
 ## Revoking a key
 
@@ -379,7 +385,11 @@ certificate, or after a void of it, the node gives the agent a new key and a new
 certificate at its next write. A key with a voided certificate is not used or
 certified again. If you do not
 know when an agent's key leaked, void each valid certificate of that agent:
-`sameroot certs` lists them by name.
+`sameroot certs` lists them by name and marks the voided ones, also when a
+certificate above them in the chain is voided.
+
+Thus a void stops a leaked key, not an agent on your machine. To stop an agent, remove its
+MCP registration.
 
 A void stops a key's writes from counting. It doesn't take back what the key's holder
 could read: for that, the data needs a new memory key.
@@ -388,6 +398,12 @@ could read: for that, the data needs a new memory key.
 
 Within one database nothing is ever deleted: every write, delete and revocation stays
 a record. To shed the history, the owner moves the database to a successor.
+
+**Bring every device online first.** Make sure that `sameroot status` shows the same root on
+all of them. A write that a device made offline before the cut, and did not send yet, is
+not carried to the successor. `sameroot late` on that device does not list it. Until
+`sameroot gc` deletes the old records, the write is still in the old database, so do not
+run `gc` when you are not sure.
 
 ```bash
 sameroot owner succeed           # the plan: the cut, what is carried, which devices, the new id
