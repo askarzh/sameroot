@@ -30,6 +30,22 @@ The server does not tell agents how to organize the memory.
 `AGENTS.md`: the key prefixes, hand-offs, and the records that an agent must keep
 correct.
 
+### Warnings about the setup
+
+Two mistakes keep a machine apart from the memory of the others, while each write still
+gives `stored: true`. The answers then have a `warnings` list with the command that
+repairs the setup:
+
+- **No certificate from the owner.** The machine writes in an area of its own. In a
+  database with `--access owner-only`, such a write is refused instead.
+- **Another memory key, or none.** The machine cannot find the names of the others. The
+  check looks at the first page of the records.
+
+`memory_status` always checks. `memory_set` checks, and the reads check when they find
+nothing. `sameroot-mcp keygen` refuses to create a key when the node already holds a
+memory with sealed values; `--force` creates it anyway, for a separate memory. The shared
+subspace has no such warnings: other writers may have keys of their own.
+
 ## Configuration
 
 - `SAMEROOT_HOME`: the node's home (default `~/.sameroot`).
@@ -38,13 +54,14 @@ correct.
 - `SAMEROOT_MEMORY_KEY`: the memory key file (default `$SAMEROOT_HOME/memory.key`).
 - `SAMEROOT_AGENT`: this agent's name (`a-z`, `0-9`, `-`, `_`; e.g. `claude`, `codex`,
   `agy`). The node signs the agent's writes with a key of its own under a certificate
-  from the device, so one agent can be revoked alone (`sameroot void <cert>`). Without
-  it, writes are signed by the device.
+  from the device, so one leaked key can be revoked alone (`sameroot void <cert>`). This
+  does not stop the agent: the node gives it a new key at its next write. To stop it,
+  remove its registration. Without a name, writes are signed by the device.
 - `SAMEROOT_PLAIN_NAMES=1`: store key names as they are (values stay sealed).
 - `SAMEROOT_ALLOW_PLAINTEXT=1`: without a key, write unsealed values instead of
   refusing.
 - `SAMEROOT_WRITE_PREFIXES`: the names that this agent may write or delete, as a
-  comma-separated list of prefixes, e.g. `decisions/candy,inbox`. A prefix covers
+  comma-separated list of prefixes, e.g. `decisions/app,inbox`. A prefix covers
   whole components: `inbox` covers `inbox/owner/x`, not `inboxes/x`. Reads are not
   limited. `memory_status` shows the list in `writes.onlyUnder`. Without it, the agent
   may write every name. A setting that names no prefix, such as `""`, `,` or `/`, is
@@ -193,8 +210,11 @@ the memory seals what it stores (`crates/sameroot-seal`).
   The memory writes version 2 only.
 - **A new owner key** (a later step of succession) changes the owner's subspace. Such
   a succession must seal the carried values again, as a new memory key does.
-- **Reading:** a sealed value opens with the key. Without it, `memory_get` reports
-  `{"sealed": true, "readable": false}`, and the CLI shows `[sealed · key … · N bytes]`.
+- **Reading:** a sealed value opens with the key. Without it, or with another key,
+  `memory_get` gives `found: false`, because the hidden name depends on the key too. The
+  answer then has `warnings` with the key ids (see "Warnings about the setup").
+  `memory_list` without a prefix shows such entries under their stored paths, with
+  `{"sealed": true, "readable": false}`. The CLI shows `[sealed · key … · N bytes]`.
   Values written before encryption still read as plaintext.
 - **Writing or deleting without a key** is refused unless `SAMEROOT_ALLOW_PLAINTEXT=1`:
   a deletion without a key would put the name in plain text into the ledger.
@@ -255,7 +275,7 @@ reaches the memory over HTTP:
 
 ```bash
 SAMEROOT_DB=<db> SAMEROOT_AGENT=claude-remote \
-SAMEROOT_WRITE_PREFIXES=decisions/candy,inbox SAMEROOT_HTTP_TOKEN=<random token> \
+SAMEROOT_WRITE_PREFIXES=decisions/app,inbox SAMEROOT_HTTP_TOKEN=<random token> \
   sameroot-mcp --http 172.17.0.1:8790
 ```
 

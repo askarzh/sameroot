@@ -2766,6 +2766,7 @@ impl Node {
             "certs" => {
                 let db = self.resolve_db(&req)?;
                 let certs = self.store().certs(&db).map_err(|e| e.to_string())?;
+                let void_targets = self.store().void_targets(&db).map_err(|e| e.to_string())?;
                 let list = certs
                     .iter()
                     .map(|c| {
@@ -2775,7 +2776,11 @@ impl Node {
                             .insert("subject", Value::Text(c.cert.subject.to_hex()))
                             .insert_opt("parent", c.cert.parent.map(|p| Value::Text(p.to_hex())))
                             .insert_opt("name", c.cert.name.clone().map(Value::Text))
-                            .insert("notAfter", Value::Uint(c.cert.not_after));
+                            .insert("notAfter", Value::Uint(c.cert.not_after))
+                            .insert(
+                                "voided",
+                                Value::Bool(void_targets.contains(&VoidTarget::Cert(c.id()))),
+                            );
                         Value::Map(m)
                     })
                     .collect();

@@ -449,6 +449,20 @@ fn one_agent_is_revoked_without_the_others() {
     ok(a.put_as("codex", "notes/after", b"still here"));
     assert_eq!(a.get(&me, "notes/after").unwrap(), b"still here");
 
+    for node in [&a, &b] {
+        let voided_names: Vec<String> = node
+            .certs()
+            .iter()
+            .filter(|c| c.flag("voided") == Some(true))
+            .filter_map(|c| c.text("name").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            voided_names,
+            ["agent claude"],
+            "only the voided one is marked"
+        );
+    }
+
     ok(a.put_as("claude", "notes/after-void", b"a new key"));
     assert_eq!(
         a.get(&me, "notes/after-void").as_deref(),
