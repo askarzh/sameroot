@@ -24,7 +24,8 @@
 //! - `SAMEROOT_ALLOW_PLAINTEXT=1`: write unsealed values when there is no key.
 //! - `SAMEROOT_WRITE_PREFIXES`: names that this agent may write or delete, as a
 //!   comma-separated list of prefixes such as `decisions/candy,inbox`. A prefix covers
-//!   whole components. Without it, the agent may write every name.
+//!   whole components. Without it, the agent may write every name. A setting that
+//!   names no prefix, such as `,`, is an error.
 //! - `SAMEROOT_HTTP_TOKEN`: with `--http`, the bearer token that every request must
 //!   carry. It is required when the address is not a loopback address.
 //!
@@ -50,7 +51,7 @@
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -1025,6 +1026,9 @@ struct HttpRequest {
     method: String,
     path: String,
     authorization: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
+    content_type: Option<String>,
     body: Vec<u8>,
 }
 
@@ -1078,6 +1082,9 @@ fn read_http_request(reader: &mut impl BufRead) -> Result<HttpRequest, HttpRespo
     };
     let path = target.split('?').next().unwrap_or("").to_owned();
     let mut authorization = None;
+    let mut host = None;
+    let mut origin = None;
+    let mut content_type = None;
     let mut content_length = 0;
     for _ in 0..=HTTP_HEADER_LIMIT {
         let line = read_http_line(reader)?;
@@ -1093,6 +1100,9 @@ fn read_http_request(reader: &mut impl BufRead) -> Result<HttpRequest, HttpRespo
                 method: method.to_owned(),
                 path,
                 authorization,
+                host,
+                origin,
+                content_type,
                 body,
             });
         }
@@ -1108,6 +1118,9 @@ fn read_http_request(reader: &mut impl BufRead) -> Result<HttpRequest, HttpRespo
             }
             "transfer-encoding" => return Err(HttpResponse::empty(411, "Length Required")),
             "authorization" => authorization = Some(value.to_owned()),
+            "host" => host = Some(value.to_owned()),
+            "origin" => origin = Some(value.to_owned()),
+            "content-type" => content_type = Some(value.to_owned()),
             _ => {}
         }
     }
@@ -1124,6 +1137,43 @@ fn same_secret(given: &[u8], expected: &[u8]) -> bool {
             == 0
 }
 
+/// Tells if `host`, a host with an optional port, names this machine: `localhost` or
+/// a loopback address.
+fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Tells if a request without a token may come from where it says. A browser page
+/// sends a foreign `Origin`; after DNS rebinding it sends a foreign `Host`.
+fn comes_from_this_machine(request: &HttpRequest) -> bool {
+    let origin_is_local = request.origin.as_deref().is_none_or(|origin| {
+        origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .is_some_and(|host| !host.contains('/') && is_loopback_host(host))
+    });
+    let host_is_local = request.host.as_deref().is_some_and(is_loopback_host);
+    origin_is_local && host_is_local
+}
+
+/// Tells if the body is declared as JSON. A browser page cannot send this type to
+/// another origin without a preflight request, which this server refuses.
+fn is_declared_json(request: &HttpRequest) -> bool {
+    request.content_type.as_deref().is_some_and(|content_type| {
+        content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    })
+}
+
 /// Answers one HTTP request: `POST /mcp` with one JSON-RPC message or a batch.
 fn respond(request: &HttpRequest, token: Option<&str>, ctx: &Ctx, rpc: Rpc) -> HttpResponse {
     if let Some(token) = token {
@@ -1132,6 +1182,8 @@ fn respond(request: &HttpRequest, token: Option<&str>, ctx: &Ctx, rpc: Rpc) -> H
         if !same_secret(given.as_bytes(), expected.as_bytes()) {
             return HttpResponse::empty(401, "Unauthorized");
         }
+    } else if !comes_from_this_machine(request) {
+        return HttpResponse::empty(403, "Forbidden");
     }
     if request.path != "/mcp" {
         return HttpResponse::empty(404, "Not Found");
@@ -1140,6 +1192,9 @@ fn respond(request: &HttpRequest, token: Option<&str>, ctx: &Ctx, rpc: Rpc) -> H
         let mut refusal = HttpResponse::empty(405, "Method Not Allowed");
         refusal.allow_post_only = true;
         return refusal;
+    }
+    if !is_declared_json(request) {
+        return HttpResponse::empty(415, "Unsupported Media Type");
     }
     let message = match serde_json::from_slice::<Json>(&request.body) {
         Ok(message) => message,
@@ -1221,12 +1276,25 @@ fn serve_http(address: &str, token: Option<&str>, ctx: &Ctx, rpc: Rpc) -> std::i
 }
 
 /// `SAMEROOT_WRITE_PREFIXES` as lists of components.
-fn write_prefixes_from(text: &str) -> Vec<Vec<String>> {
-    text.split(',')
+/// Unset means that the agent may write every name. A setting that names no prefix is
+/// an error, so that a mistyped setting does not allow every name.
+fn write_prefixes_from(setting: Option<&str>) -> Result<Vec<Vec<String>>, String> {
+    let Some(setting) = setting else {
+        return Ok(Vec::new());
+    };
+    let prefixes: Vec<Vec<String>> = setting
+        .split(',')
         .map(|prefix| prefix.trim().trim_matches('/'))
         .filter(|prefix| !prefix.is_empty())
         .map(|prefix| prefix.split('/').map(str::to_owned).collect())
-        .collect()
+        .collect();
+    if prefixes.is_empty() {
+        return Err(format!(
+            "SAMEROOT_WRITE_PREFIXES is set to {setting:?}, which names no prefix; \
+             unset it to let this agent write every name"
+        ));
+    }
+    Ok(prefixes)
 }
 
 fn main() {
@@ -1285,6 +1353,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let write_prefixes_setting = std::env::var("SAMEROOT_WRITE_PREFIXES").ok();
+    let write_prefixes = match write_prefixes_from(write_prefixes_setting.as_deref()) {
+        Ok(write_prefixes) => write_prefixes,
+        Err(e) => {
+            eprintln!("sameroot-mcp: {e}");
+            std::process::exit(1);
+        }
+    };
     let ctx = Ctx {
         key,
         hide_names: std::env::var("SAMEROOT_PLAIN_NAMES").map_or(true, |v| v != "1"),
@@ -1293,9 +1369,7 @@ fn main() {
         db: RefCell::new(None),
         shared,
         own_writer: RefCell::new(None),
-        write_prefixes: write_prefixes_from(
-            &std::env::var("SAMEROOT_WRITE_PREFIXES").unwrap_or_default(),
-        ),
+        write_prefixes,
     };
     if args.first().map(String::as_str) == Some("--http") {
         let Some(address) = args.get(1) else {
@@ -1558,7 +1632,7 @@ mod tests {
         let f = Fake::new();
         let rpc = |m| f.call(m);
         let mut c = ctx(Some(MemoryKey::from_bytes(&[9; 32]).unwrap()), true, false);
-        c.write_prefixes = write_prefixes_from(" decisions/candy/ , inbox ,");
+        c.write_prefixes = write_prefixes_from(Some(" decisions/candy/ , inbox ,")).unwrap();
         call(
             &c,
             &rpc,
@@ -1602,8 +1676,107 @@ mod tests {
             method: method.into(),
             path: path.into(),
             authorization: authorization.map(str::to_owned),
+            host: Some("127.0.0.1:8790".into()),
+            origin: None,
+            content_type: Some("application/json".into()),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    #[test]
+    fn http_without_a_token_refuses_a_browser_origin_and_a_foreign_host() {
+        let c = ctx(Some(MemoryKey::generate()), true, false);
+        let no_node = |_: Map| -> Result<Map, String> { Err("no node".into()) };
+        let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let status_without_token =
+            |request: HttpRequest| respond(&request, None, &c, &no_node).status;
+        let with_origin = |origin: &str| {
+            let mut request = http_request("POST", "/mcp", None, ping);
+            request.origin = Some(origin.into());
+            request
+        };
+        let with_host = |host: Option<&str>| {
+            let mut request = http_request("POST", "/mcp", None, ping);
+            request.host = host.map(str::to_owned);
+            request
+        };
+        assert_eq!(
+            status_without_token(with_origin("https://attacker.example.org")),
+            403
+        );
+        assert_eq!(status_without_token(with_origin("null")), 403);
+        assert_eq!(
+            status_without_token(with_origin("http://127.0.0.1.example.org")),
+            403
+        );
+        assert_eq!(
+            status_without_token(with_origin("http://localhost:8790")),
+            200
+        );
+        assert_eq!(
+            status_without_token(with_origin("http://127.0.0.1:8790")),
+            200
+        );
+        assert_eq!(status_without_token(with_origin("http://[::1]:8790")), 200);
+        assert_eq!(
+            status_without_token(with_host(Some("attacker.example.org:8790"))),
+            403
+        );
+        assert_eq!(
+            status_without_token(with_host(Some("localhost.example.org"))),
+            403
+        );
+        assert_eq!(status_without_token(with_host(None)), 403);
+        assert_eq!(status_without_token(with_host(Some("localhost"))), 200);
+        assert_eq!(status_without_token(with_host(Some("[::1]:8790"))), 200);
+        let mut behind_proxy = http_request("POST", "/mcp", Some("Bearer t0k"), ping);
+        behind_proxy.host = Some("memory.example.org".into());
+        behind_proxy.origin = Some("https://agent.example.org".into());
+        assert_eq!(
+            respond(&behind_proxy, Some("t0k"), &c, &no_node).status,
+            200
+        );
+    }
+
+    #[test]
+    fn http_refuses_a_body_that_is_not_declared_as_json() {
+        let c = ctx(Some(MemoryKey::generate()), true, false);
+        let no_node = |_: Map| -> Result<Map, String> { Err("no node".into()) };
+        let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let status_with_type = |content_type: Option<&str>, token: Option<&str>| {
+            let authorization = token.map(|t| format!("Bearer {t}"));
+            let mut request = http_request("POST", "/mcp", authorization.as_deref(), ping);
+            request.content_type = content_type.map(str::to_owned);
+            respond(&request, token, &c, &no_node).status
+        };
+        assert_eq!(status_with_type(Some("text/plain"), None), 415);
+        assert_eq!(status_with_type(None, None), 415);
+        assert_eq!(status_with_type(Some("text/plain"), Some("t0k")), 415);
+        assert_eq!(
+            status_with_type(Some("Application/JSON; charset=utf-8"), None),
+            200
+        );
+    }
+
+    #[test]
+    fn http_requests_keep_host_origin_and_content_type() {
+        let raw = "POST /mcp HTTP/1.1\r\nHost: localhost:8790\r\nOrigin: http://localhost:8790\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let request = read_http_request(&mut raw.as_bytes()).ok().unwrap();
+        assert_eq!(request.host.as_deref(), Some("localhost:8790"));
+        assert_eq!(request.origin.as_deref(), Some("http://localhost:8790"));
+        assert_eq!(request.content_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn write_prefixes_that_name_nothing_are_an_error() {
+        assert_eq!(write_prefixes_from(None), Ok(Vec::new()));
+        for setting in ["", ",", "/", " , / ,"] {
+            assert!(write_prefixes_from(Some(setting)).is_err(), "{setting:?}");
+        }
+        assert_eq!(
+            write_prefixes_from(Some(" decisions/candy/ , inbox ,")).map(|prefixes| prefixes.len()),
+            Ok(2)
+        );
     }
 
     #[test]
