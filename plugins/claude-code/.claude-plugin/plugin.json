@@ -1,0 +1,34 @@
+{
+  "name": "sameroot",
+  "version": "0.1.0",
+  "description": "Shared memory for your agents on all your machines (experimental). Adds the memory tools, the rules for their use, and a guided setup.",
+  "author": { "name": "Askar Zhakenov" },
+  "homepage": "https://github.com/askarzh/sameroot",
+  "repository": "https://github.com/askarzh/sameroot",
+  "license": "MIT",
+  "keywords": ["memory", "mcp", "peer-to-peer", "agents"],
+  "userConfig": {
+    "agent_name": {
+      "type": "string",
+      "title": "Agent name",
+      "description": "The name that signs the writes of Claude Code on this machine: a-z, 0-9, - and _. Use a different name on each machine, for example claude-laptop.",
+      "default": "claude"
+    },
+    "database": {
+      "type": "string",
+      "title": "Database id",
+      "description": "Necessary only when the node holds more than one database: the id of the memory, or its first characters. Leave it empty if you are not sure.",
+      "default": ""
+    }
+  },
+  "mcpServers": {
+    "sameroot": {
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/start-memory-server.sh"],
+      "env": {
+        "SAMEROOT_AGENT": "${user_config.agent_name}",
+        "SAMEROOT_DB": "${user_config.database}"
+      }
+    }
+  }
+}

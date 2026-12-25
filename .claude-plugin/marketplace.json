@@ -1,0 +1,13 @@
+{
+  "name": "sameroot",
+  "description": "Sameroot: shared memory for AI agents on your machines, with no central server.",
+  "owner": { "name": "Askar Zhakenov" },
+  "plugins": [
+    {
+      "name": "sameroot",
+      "source": "./plugins/claude-code",
+      "description": "Shared memory for your agents on all your machines (experimental). Adds the memory tools, the rules for their use, and a guided setup.",
+      "category": "productivity"
+    }
+  ]
+}

@@ -275,7 +275,10 @@ These examples use the defaults: the node's home is `~/.sameroot`, the memory ke
 add `SAMEROOT_HOME` to the environment. Give each agent its own name in
 `SAMEROOT_AGENT`. Replace `<db>` with the database id or a prefix of it.
 
-Claude Code (user scope):
+Claude Code, with the [plugin](../plugins/claude-code/README.md): it registers the server
+and gives Claude the agent instructions. Use the plugin or the command below, not both.
+
+Claude Code by hand (user scope):
 
 ```bash
 claude mcp add --scope user sameroot -e SAMEROOT_DB=<db> -e SAMEROOT_AGENT=claude \

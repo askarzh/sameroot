@@ -29,6 +29,9 @@ jobs:
             - name: Format
               run: cargo fmt --all --check
 
+            - name: Claude Code plugin
+              run: scripts/check-claude-plugin.sh
+
             - name: Clippy
               run: cargo clippy --workspace --all-targets -- -D warnings
 
