@@ -348,7 +348,7 @@ sameroot owner create-db ideas --price 20 --price-above 4096:24
   work. On one core of an arm64 server, 20 bits took 0.6 s (mean of 300 records) and 22
   bits 2.4 s (mean of 60). The time of one record is luck: at 20 bits, half took less than
   0.45 s and the slowest took 3.6 s. `cargo run --release -p sameroot-core --example
-  work_speed` gives a rough number for your machine, from only 10 records.
+  work_speed` estimates the times for your machine.
 - `--price-above BYTES:BITS` is the price of a record with a value larger than `BYTES`.
 - A void of a certificate that does not come from the owner costs the price too.
 - Every node checks the work of every record, from the record alone. A record without the
