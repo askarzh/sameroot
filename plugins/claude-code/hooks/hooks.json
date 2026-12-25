@@ -1,0 +1,18 @@
+{
+  "description": "Tells Claude at the start of a session how to use the shared memory.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/session-instructions.sh"],
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

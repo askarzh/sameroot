@@ -36,6 +36,22 @@ each card is its node's fingerprint, so the same colour means the same records.
 
 ## Quick start: one machine, one agent
 
+**With Claude Code, the plugin does these steps with you.** Type in a session:
+
+```
+/plugin marketplace add askarzh/sameroot
+/plugin install sameroot@sameroot
+/reload-plugins
+/sameroot:setup
+```
+
+Claude explains each step before it does it. The setup installs the binaries, starts the
+node as a service, and creates the memory or joins the one of another machine. The plugin
+also gives Claude the rules for the use of the memory.
+[Its README](plugins/claude-code/README.md) shows what it changes on your machine.
+
+The steps by hand, for any agent:
+
 1. **Install the binaries and start the node.** Set `VERSION` to the tag of the
    [latest release](https://github.com/askarzh/sameroot/releases), and `TARGET` to your
    platform: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, or
@@ -525,7 +541,8 @@ Not yet:
 | [`spec/`](spec/) | The specification of format 1 (outline) |
 | [`vectors/`](vectors/) | Language-neutral conformance vectors; never regenerated to make a test pass |
 | [`deploy/`](deploy/) | The relay deployment |
-| [`scripts/`](scripts/) | Local multi-node scenarios |
+| [`plugins/`](plugins/) | The Claude Code plugin: the memory tools, the agent instructions and a guided setup |
+| [`scripts/`](scripts/) | Local multi-node scenarios, and the check of the plugin |
 
 ## Development
 

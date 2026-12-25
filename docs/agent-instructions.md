@@ -36,6 +36,10 @@ a session:
 | Codex | `~/.codex/AGENTS.md` (all projects) or `AGENTS.md` in a repository |
 | Antigravity | `~/.gemini/GEMINI.md` |
 
+The [Claude Code plugin](../plugins/claude-code/README.md) gives the block to Claude at
+the start of each session, so there you do not copy it. If your `CLAUDE.md` has the block,
+the plugin does not give it a second time.
+
 Use one file for all agents if you can, for example one file and links to it. Then the
 agents follow the same rules.
 
